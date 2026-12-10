@@ -1,0 +1,302 @@
+"""Command-line interface for Evalith."""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from evalith import __version__
+from evalith.client import OpenAIEndpointClient
+from evalith.compare import (
+    evaluate_verdict,
+    load_receipt,
+    render_markdown_report,
+    save_receipt,
+)
+from evalith.deploy import RemoteDockerSandbox, RemoteHostConfig
+from evalith.gates import run_gate_suite
+from evalith.privacy import find_privacy_violations
+from evalith.runner import run_suite_scenarios
+from evalith.schema import (
+    EngineFingerprint,
+    GateSuiteResult,
+    ReceiptV1,
+    RegressionPolicy,
+    VerdictStatus,
+)
+from evalith.suites import list_builtin_suites, load_deploy_profile, load_suite
+
+app = typer.Typer(
+    name="evalith",
+    help="Engine-agnostic LLM inference gain evaluator and fail-stop correctness judge.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+@app.command("suites")
+def suites_cmd() -> None:
+    """List built-in declarative benchmark & gate suites."""
+    table = Table(title="Built-in Evalith Suites")
+    table.add_column("Suite ID", style="cyan")
+    table.add_column("Gates", justify="right")
+    table.add_column("Scenarios", justify="right")
+    table.add_column("Description")
+    for sid in list_builtin_suites():
+        spec = load_suite(sid)
+        table.add_row(sid, str(len(spec.gates)), str(len(spec.scenarios)), spec.description)
+    console.print(table)
+
+
+@app.command("gate")
+def gate_cmd(
+    endpoint: str = typer.Option(..., "--endpoint", help="OpenAI-compatible base URL."),
+    model: str = typer.Option(..., "--model", help="Served model name."),
+    suite: str = typer.Option("qwen4_plan1_plan2", "--suite", help="Suite ID or YAML/JSON path."),
+    api_key: str | None = typer.Option(None, "--api-key", envvar="EVALITH_API_KEY"),
+    fail_fast: bool = typer.Option(False, "--fail-fast", help="Stop on first failed gate."),
+) -> None:
+    """Run fail-stop correctness, repeated-key needle, long-context, and APC gates only."""
+    spec = load_suite(suite)
+    client = OpenAIEndpointClient(endpoint, model, api_key=api_key)
+    if not client.check_health():
+        console.print(f"[red]Endpoint unhealthy or unreachable: {endpoint}[/red]")
+        raise typer.Exit(code=2)
+
+    res = run_gate_suite(client, spec.gates or None, fail_fast=fail_fast)
+    _print_gate_table(res)
+    if not res.passed:
+        raise typer.Exit(code=1)
+
+
+@app.command("run")
+def run_cmd(
+    endpoint: str = typer.Option(..., "--endpoint", help="OpenAI-compatible base URL."),
+    model: str = typer.Option(..., "--model", help="Served model name."),
+    suite: str = typer.Option("qwen4_plan1_plan2", "--suite", help="Suite ID or YAML/JSON path."),
+    engine: str = typer.Option("zstep", "--engine", help="Engine label (zstep, xengine, vllm)."),
+    version: str = typer.Option("dev", "--version", help="Engine version or git SHA."),
+    hardware: str = typer.Option("unknown", "--hardware", help="Hardware label, e.g. ppu-zw810e."),
+    tp_size: int = typer.Option(1, "--tp-size", min=1),
+    api_key: str | None = typer.Option(None, "--api-key", envvar="EVALITH_API_KEY"),
+    skip_gates: bool = typer.Option(False, "--skip-gates", help="Skip accuracy gates (not allowed for ACCEPTED verdicts)."),
+    incumbent: Path | None = typer.Option(None, "--incumbent", help="Baseline ReceiptV1 JSON."),
+    competitor: Path | None = typer.Option(None, "--competitor", help="Competitor ReceiptV1 JSON."),
+    save_receipt_path: Path | None = typer.Option(None, "--save-receipt", help="Output ReceiptV1 JSON path."),
+    ledger_path: Path | None = typer.Option(None, "--ledger", help="Optional append-only JSONL ledger."),
+    markdown_out: Path | None = typer.Option(None, "--markdown-out", help="Optional PR Markdown output."),
+    max_tps_regression: float = typer.Option(3.0, "--max-tps-regression"),
+    min_tps_gain: float = typer.Option(1.0, "--min-tps-gain"),
+) -> None:
+    """Run fail-stop gates + declarative serving matrix and emit sanitized Receipt v1 + verdict."""
+    spec = load_suite(suite)
+    run_id = uuid.uuid4().hex[:10]
+    client = OpenAIEndpointClient(endpoint, model, api_key=api_key)
+    if not client.check_health():
+        console.print(f"[red]Endpoint unhealthy or unreachable: {endpoint}[/red]")
+        raise typer.Exit(code=2)
+
+    if skip_gates:
+        gate_res = GateSuiteResult(passed=False, failed_case_ids=["gates_skipped"])
+    else:
+        gate_res = run_gate_suite(client, spec.gates or None, fail_fast=False)
+        _print_gate_table(gate_res)
+        if not gate_res.passed:
+            console.print("[red]Fail-stop: accuracy/APC gate failed; aborting benchmark run.[/red]")
+            receipt = ReceiptV1(
+                evalith_version=__version__,
+                run_id=run_id,
+                suite_id=spec.suite_id,
+                fingerprint=EngineFingerprint(
+                    engine=engine,
+                    version=version,
+                    model=model,
+                    hardware=hardware,
+                    tp_size=tp_size,
+                ),
+                gates=gate_res,
+            )
+            if save_receipt_path is not None:
+                save_receipt(receipt, save_receipt_path, ledger_path=ledger_path)
+            raise typer.Exit(code=1)
+
+    def _on_scenario(m) -> None:
+        console.print(
+            f"[cyan]{m.scenario_id:20s}[/cyan] | in={m.avg_input_tokens:6.0f} "
+            f"hit={m.avg_cached_tokens:6.0f} | TTFT={m.ttft_mean_ms:7.1f}ms "
+            f"| TPOT={m.tpot_mean_ms:5.2f}ms | TPS={m.output_tps:7.1f} tok/s | wall={m.wall_s:5.2f}s"
+        )
+
+    scenarios, jit_findings = run_suite_scenarios(
+        client, spec, run_nonce=run_id, progress_cb=_on_scenario
+    )
+    receipt = ReceiptV1(
+        evalith_version=__version__,
+        run_id=run_id,
+        suite_id=spec.suite_id,
+        fingerprint=EngineFingerprint(
+            engine=engine,
+            version=version,
+            model=model,
+            hardware=hardware,
+            tp_size=tp_size,
+        ),
+        gates=gate_res,
+        scenarios=scenarios,
+        cold_jit_findings=jit_findings,
+    )
+    if save_receipt_path is not None:
+        receipt = save_receipt(receipt, save_receipt_path, ledger_path=ledger_path)
+
+    inc_rec = load_receipt(incumbent) if incumbent is not None else None
+    comp_rec = load_receipt(competitor) if competitor is not None else None
+    policy = RegressionPolicy(
+        max_tps_regression_pct=max_tps_regression,
+        min_weighted_tps_gain_pct=min_tps_gain,
+        require_gates_pass=not skip_gates,
+    )
+    weights = {s.scenario_id: s.weight for s in spec.scenarios}
+    verdict = evaluate_verdict(
+        receipt,
+        incumbent=inc_rec,
+        competitor=comp_rec,
+        policy=policy,
+        scenario_weights=weights,
+    )
+    md = render_markdown_report(receipt, verdict, incumbent=inc_rec, competitor=comp_rec)
+    console.print("\n" + md)
+    if markdown_out is not None:
+        markdown_out.parent.mkdir(parents=True, exist_ok=True)
+        markdown_out.write_text(md, encoding="utf-8")
+    if verdict.status == VerdictStatus.REJECTED:
+        raise typer.Exit(code=1)
+
+
+@app.command("compare")
+def compare_cmd(
+    candidate: Path = typer.Argument(..., help="Candidate ReceiptV1 JSON."),
+    incumbent: Path | None = typer.Option(None, "--incumbent", help="Incumbent ReceiptV1 JSON."),
+    competitor: Path | None = typer.Option(None, "--competitor", help="Competitor ReceiptV1 JSON."),
+    max_tps_regression: float = typer.Option(3.0, "--max-tps-regression"),
+    min_tps_gain: float = typer.Option(1.0, "--min-tps-gain"),
+    markdown_out: Path | None = typer.Option(None, "--markdown-out"),
+) -> None:
+    """Compare saved ReceiptV1 JSON artifacts and emit admission verdict + PR Markdown."""
+    cand_rec = load_receipt(candidate)
+    inc_rec = load_receipt(incumbent) if incumbent is not None else None
+    comp_rec = load_receipt(competitor) if competitor is not None else None
+    policy = RegressionPolicy(
+        max_tps_regression_pct=max_tps_regression,
+        min_weighted_tps_gain_pct=min_tps_gain,
+    )
+    verdict = evaluate_verdict(
+        cand_rec, incumbent=inc_rec, competitor=comp_rec, policy=policy
+    )
+    md = render_markdown_report(cand_rec, verdict, incumbent=inc_rec, competitor=comp_rec)
+    console.print(md)
+    if markdown_out is not None:
+        markdown_out.parent.mkdir(parents=True, exist_ok=True)
+        markdown_out.write_text(md, encoding="utf-8")
+    if verdict.status == VerdictStatus.REJECTED:
+        raise typer.Exit(code=1)
+
+
+@app.command("sandbox-run")
+def sandbox_run_cmd(
+    profile: Path = typer.Option(..., "--profile", help="DeployProfileSpec YAML/JSON path."),
+    host: str = typer.Option(..., "--host", envvar="EVALITH_REMOTE_HOST", help="Remote host."),
+    user: str = typer.Option("root", "--user", envvar="EVALITH_REMOTE_USER"),
+    port: int = typer.Option(22, "--port", envvar="EVALITH_REMOTE_PORT"),
+    password_env: str | None = typer.Option(
+        None,
+        "--password-env",
+        help="Name of environment variable holding SSH password (never pass raw secret in CLI).",
+    ),
+    overlay: Path | None = typer.Option(
+        None, "--overlay", help="Local git worktree/repo whose modified files are mounted :ro."
+    ),
+    suite: str = typer.Option("qwen4_plan1_plan2", "--suite"),
+    version: str = typer.Option("candidate", "--version"),
+    incumbent: Path | None = typer.Option(None, "--incumbent"),
+    competitor: Path | None = typer.Option(None, "--competitor"),
+    save_receipt_path: Path | None = typer.Option(None, "--save-receipt"),
+    ledger_path: Path | None = typer.Option(None, "--ledger"),
+    markdown_out: Path | None = typer.Option(None, "--markdown-out"),
+    persist_cache_dir: str | None = typer.Option(None, "--persist-cache-dir"),
+    keep_container: bool = typer.Option(False, "--keep-container"),
+) -> None:
+    """Deploy candidate overlay onto free remote GPUs, run gates + suite, and always clean up."""
+    prof = load_deploy_profile(profile)
+    run_id = uuid.uuid4().hex[:10]
+    host_cfg = RemoteHostConfig(host=host, user=user, port=port, password_env=password_env)
+    with RemoteDockerSandbox(
+        host_cfg,
+        prof,
+        run_id=run_id,
+        overlay_repo=overlay.expanduser().resolve() if overlay else None,
+        keep_container=keep_container,
+        persist_cache_dir=persist_cache_dir,
+    ) as box:
+        console.print(
+            f"[green]Sandbox {box.container_name} ready on free GPUs {box.allocated_gpus} "
+            f"(port {prof.serve_port}).[/green]"
+        )
+        run_cmd(
+            endpoint=f"http://{host}:{prof.serve_port}",
+            model=prof.model,
+            suite=suite,
+            engine=prof.engine,
+            version=version,
+            hardware=prof.hardware,
+            tp_size=prof.tp_size,
+            api_key=None,
+            skip_gates=False,
+            incumbent=incumbent,
+            competitor=competitor,
+            save_receipt_path=save_receipt_path,
+            ledger_path=ledger_path,
+            markdown_out=markdown_out,
+            max_tps_regression=3.0,
+            min_tps_gain=1.0,
+        )
+
+
+@app.command("scrub-check")
+def scrub_check_cmd(
+    paths: list[Path] = typer.Argument(..., help="Files to scan for private IPs/registries/paths."),
+) -> None:
+    """Fail with exit code 1 if any file leaks private IPs, registries, credentials, or paths."""
+    found = 0
+    for path in paths:
+        violations = find_privacy_violations(path.read_text(encoding="utf-8"))
+        for v in violations:
+            console.print(f"[red]{path}: {v}[/red]")
+            found += 1
+    if found:
+        raise typer.Exit(code=1)
+    console.print(f"[green]Privacy scan clean across {len(paths)} file(s).[/green]")
+
+
+def _print_gate_table(res: GateSuiteResult) -> None:
+    table = Table(title="Evalith Correctness & APC Gates")
+    table.add_column("Case", style="cyan")
+    table.add_column("Status")
+    table.add_column("Prompt", justify="right")
+    table.add_column("Cached", justify="right")
+    table.add_column("Time (s)", justify="right")
+    table.add_column("Detail")
+    for c in res.cases:
+        badge = "[green]PASS[/green]" if c.passed else "[red]FAIL[/red]"
+        table.add_row(
+            c.case_id,
+            badge,
+            str(c.prompt_tokens),
+            str(c.cached_tokens),
+            f"{c.elapsed_s:.2f}",
+            c.reason or c.sample_excerpt[:60],
+        )
+    console.print(table)

@@ -1,0 +1,250 @@
+"""Frozen Receipt v1 contracts, workload suite specs, and admission verdict models."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Literal
+
+from pydantic import BaseModel, Field, model_validator
+
+
+class VerdictStatus(str, Enum):
+    ACCEPTED = "ACCEPTED"
+    REJECTED = "REJECTED"
+    INCONCLUSIVE = "INCONCLUSIVE"
+
+
+class EngineFingerprint(BaseModel):
+    """Sanitized metadata identifying the evaluated engine and configuration."""
+
+    engine: str = Field(min_length=1, description="Engine name, e.g. zstep, xengine, vllm.")
+    version: str = Field(default="unknown", description="Engine version or git SHA.")
+    model: str = Field(min_length=1, description="Served model ID.")
+    hardware: str = Field(default="unknown", description="Accelerator family, e.g. ppu-zw810e.")
+    tp_size: int = Field(default=1, ge=1)
+    extra_flags: dict[str, str | int | float | bool] = Field(default_factory=dict)
+
+
+class GateCaseSpec(BaseModel):
+    """Single correctness / recall / APC gate case definition."""
+
+    case_id: str = Field(min_length=1)
+    kind: Literal[
+        "greedy_exact",
+        "needle_repeated_cold",
+        "needle_repeated_warm_apc",
+        "needle_long_cold",
+        "needle_long_warm_apc",
+        "misaligned_concurrent_apc",
+    ]
+    target_tokens: int = Field(default=0, ge=0)
+    max_tokens: int = Field(default=256, ge=16)
+    min_cached_tokens: int = Field(default=0, ge=0)
+    expected_substring: str = Field(default="")
+    prompt: str = Field(default="")
+
+
+class GateCaseResult(BaseModel):
+    """Execution outcome for one gate case."""
+
+    case_id: str
+    kind: str
+    passed: bool
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    elapsed_s: float = 0.0
+    reason: str = ""
+    sample_excerpt: str = ""
+
+
+class GateSuiteResult(BaseModel):
+    """Aggregated fail-stop correctness gate outcome."""
+
+    passed: bool
+    cases: list[GateCaseResult] = Field(default_factory=list)
+    failed_case_ids: list[str] = Field(default_factory=list)
+
+
+class ScenarioSpec(BaseModel):
+    """Declarative serving benchmark scenario (concurrency sweep or RPS sweep)."""
+
+    scenario_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    input_tokens: int = Field(ge=16)
+    output_tokens: int = Field(ge=1)
+    prefix_hit_ratio: float = Field(default=0.0, ge=0.0, lt=1.0)
+    concurrency: int = Field(default=1, ge=1)
+    num_requests: int | None = Field(default=None, ge=1)
+    arrival_rate_rps: float | None = Field(default=None, gt=0.0)
+    weight: float = Field(default=1.0, gt=0.0)
+    cold_jit_check: bool = Field(
+        default=False,
+        description="Run a second warm pass if true to detect cold Triton/graph JIT jitter.",
+    )
+    ignore_eos: bool = True
+
+    @model_validator(mode="after")
+    def _resolve_num_requests(self) -> ScenarioSpec:
+        if self.num_requests is None:
+            self.num_requests = self.concurrency
+        if self.arrival_rate_rps is not None and self.num_requests < 2:
+            raise ValueError("num_requests must be >= 2 when arrival_rate_rps is set")
+        return self
+
+
+class SuiteSpec(BaseModel):
+    """Full declarative evaluation suite combining fail-stop gates and serving scenarios."""
+
+    suite_id: str = Field(min_length=1)
+    description: str = ""
+    gates: list[GateCaseSpec] = Field(default_factory=list)
+    scenarios: list[ScenarioSpec] = Field(default_factory=list)
+    cold_jit_ratio_threshold: float = Field(default=1.25, gt=1.0)
+
+
+class ScenarioMetrics(BaseModel):
+    """Measured latency, throughput, and cache-hit metrics for one scenario."""
+
+    scenario_id: str
+    title: str
+    num_requests: int
+    completed_requests: int
+    avg_input_tokens: float
+    avg_cached_tokens: float
+    total_output_tokens: int
+    ttft_mean_ms: float
+    ttft_p50_ms: float
+    ttft_p90_ms: float
+    ttft_p99_ms: float
+    tpot_mean_ms: float
+    tpot_p90_ms: float
+    tpot_p99_ms: float
+    itl_p99_ms: float
+    output_tps: float
+    wall_s: float
+    completion_rate: float
+
+
+class ColdJitFinding(BaseModel):
+    """Warning emitted when cold pass TTFT substantially exceeds warm steady-state TTFT."""
+
+    scenario_id: str
+    cold_ttft_ms: float
+    warm_ttft_ms: float
+    ratio: float
+    message: str
+
+
+class ReceiptV1(BaseModel):
+    """Immutable, sanitized Receipt v1 contract shared between evalith and evolith."""
+
+    schema_version: Literal["evalith.receipt.v1"] = "evalith.receipt.v1"
+    evalith_version: str = "0.1.0"
+    run_id: str
+    created_at_utc: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
+    )
+    suite_id: str
+    fingerprint: EngineFingerprint
+    gates: GateSuiteResult
+    scenarios: list[ScenarioMetrics] = Field(default_factory=list)
+    cold_jit_findings: list[ColdJitFinding] = Field(default_factory=list)
+    notes: str = ""
+
+    def scenario_map(self) -> dict[str, ScenarioMetrics]:
+        return {s.scenario_id: s for s in self.scenarios}
+
+
+class RegressionPolicy(BaseModel):
+    """Deterministic admission thresholds for candidate vs incumbent evaluation."""
+
+    max_tps_regression_pct: float = Field(
+        default=3.0,
+        ge=0.0,
+        description="Maximum allowed per-scenario output TPS drop (%) before REJECTED.",
+    )
+    max_ttft_regression_pct: float = Field(
+        default=5.0,
+        ge=0.0,
+        description="Maximum allowed per-scenario TTFT increase (%) before REJECTED.",
+    )
+    max_tpot_regression_pct: float = Field(
+        default=5.0,
+        ge=0.0,
+        description="Maximum allowed per-scenario TPOT increase (%) before REJECTED.",
+    )
+    min_weighted_tps_gain_pct: float = Field(
+        default=1.0,
+        ge=0.0,
+        description="Minimum weighted TPS gain (%) to earn ACCEPTED over incumbent.",
+    )
+    min_completion_rate: float = Field(default=0.99, gt=0.0, le=1.0)
+    require_gates_pass: bool = True
+
+
+class ScenarioDelta(BaseModel):
+    """Per-scenario comparison between candidate, incumbent, and optional competitor."""
+
+    scenario_id: str
+    title: str
+    candidate_ttft_ms: float
+    candidate_tpot_ms: float
+    candidate_tps: float
+    incumbent_ttft_ms: float | None = None
+    incumbent_tpot_ms: float | None = None
+    incumbent_tps: float | None = None
+    vs_incumbent_ttft_pct: float | None = None
+    vs_incumbent_tpot_pct: float | None = None
+    vs_incumbent_tps_pct: float | None = None
+    competitor_ttft_ms: float | None = None
+    competitor_tpot_ms: float | None = None
+    competitor_tps: float | None = None
+    vs_competitor_ttft_pct: float | None = None
+    vs_competitor_tpot_pct: float | None = None
+    vs_competitor_tps_pct: float | None = None
+    regressed: bool = False
+    regression_reasons: list[str] = Field(default_factory=list)
+
+
+class ComparisonVerdict(BaseModel):
+    """Structured admission verdict comparing candidate against incumbent and competitor."""
+
+    schema_version: Literal["evalith.verdict.v1"] = "evalith.verdict.v1"
+    status: VerdictStatus
+    weighted_tps_gain_pct: float | None = None
+    gates_passed: bool
+    reasons: list[str] = Field(default_factory=list)
+    cold_jit_warnings: list[ColdJitFinding] = Field(default_factory=list)
+    deltas: list[ScenarioDelta] = Field(default_factory=list)
+
+
+class DeployProfileSpec(BaseModel):
+    """Declarative remote Docker overlay deployment profile (kept free of secrets/IPs)."""
+
+    profile_id: str = Field(min_length=1)
+    engine: str = Field(min_length=1)
+    hardware: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    tp_size: int = Field(ge=1)
+    total_host_gpus: int = Field(default=8, ge=1)
+    allowed_gpu_ids: list[int] | None = Field(
+        default=None,
+        description="Optional allowlist of GPU indices that may be allocated if free.",
+    )
+    docker_image: str = Field(min_length=1)
+    model_host_dir: str = Field(min_length=1)
+    model_container_dir: str = "/model"
+    container_repo_root: str = "/opt/zstep"
+    serve_port: int = Field(default=18192, ge=1024, le=65535)
+    ready_timeout_s: int = Field(default=900, ge=30)
+    shm_size: str = "128g"
+    env: dict[str, str] = Field(default_factory=dict)
+    serve_args: list[str] = Field(default_factory=list)
+    cache_env_keys: tuple[str, ...] = (
+        "TORCH_EXTENSIONS_DIR",
+        "TRITON_CACHE_DIR",
+        "XDG_CACHE_HOME",
+        "HF_HOME",
+    )

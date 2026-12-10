@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+.venv/
+venv/
+.ci_linux.env
+receipts/*.json
+receipts/*.jsonl
+receipts/*.md
+!receipts/.gitkeep
+profiles/local/
+.DS_Store

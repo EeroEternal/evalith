@@ -1,0 +1,57 @@
+{
+  "suite_id": "quick_smoke",
+  "description": "Fast smoke verification: greedy + 4.5K repeated-key needle/APC + misaligned concurrent APC + 2K/8K single-stream latency.",
+  "cold_jit_ratio_threshold": 1.25,
+  "gates": [
+    {
+      "case_id": "greedy_math",
+      "kind": "greedy_exact",
+      "prompt": "Compute 37 * 43 and give only the final integer.",
+      "expected_substring": "1591",
+      "max_tokens": 128
+    },
+    {
+      "case_id": "needle_4k_repeated_cold",
+      "kind": "needle_repeated_cold",
+      "target_tokens": 4500,
+      "expected_substring": "739184",
+      "max_tokens": 256
+    },
+    {
+      "case_id": "needle_4k_repeated_warm_apc",
+      "kind": "needle_repeated_warm_apc",
+      "target_tokens": 4500,
+      "expected_substring": "739184",
+      "min_cached_tokens": 2048,
+      "max_tokens": 256
+    },
+    {
+      "case_id": "misaligned_concurrent_apc",
+      "kind": "misaligned_concurrent_apc",
+      "target_tokens": 6000,
+      "expected_substring": "519283",
+      "min_cached_tokens": 2048,
+      "max_tokens": 256
+    }
+  ],
+  "scenarios": [
+    {
+      "scenario_id": "smoke_2k_c1",
+      "title": "Smoke 2K / 0% / C1",
+      "input_tokens": 2048,
+      "output_tokens": 256,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 1,
+      "weight": 1.0
+    },
+    {
+      "scenario_id": "smoke_8k_c1",
+      "title": "Smoke 8K / 0% / C1",
+      "input_tokens": 8192,
+      "output_tokens": 256,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 1,
+      "weight": 1.0
+    }
+  ]
+}

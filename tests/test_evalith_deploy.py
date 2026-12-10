@@ -1,0 +1,100 @@
+"""Tests for safe remote sandbox GPU selection, overlay command building, and built-in suites."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from evalith.deploy import build_docker_run_cmd, parse_occupied_gpu_ids, select_free_gpus
+from evalith.privacy import find_privacy_violations
+from evalith.suites import list_builtin_suites, load_deploy_profile, load_suite
+
+
+def test_parse_occupied_and_select_free_gpus() -> None:
+    env_blob = """
+    PATH=/usr/local/bin
+    CUDA_VISIBLE_DEVICES=8,9,10,11
+    NVIDIA_VISIBLE_DEVICES=12,13
+    HGGC_VISIBLE_DEVICES=14,15
+    CUDA_VISIBLE_DEVICES=none
+    """
+    occupied = parse_occupied_gpu_ids(env_blob)
+    assert occupied == {8, 9, 10, 11, 12, 13, 14, 15}
+
+    picked2 = select_free_gpus(total_gpus=16, occupied_gpus=occupied, needed=2)
+    assert picked2 == [0, 1]
+
+    picked4 = select_free_gpus(
+        total_gpus=16, occupied_gpus=occupied | {0, 1}, needed=4, allowed_gpu_ids=list(range(8))
+    )
+    assert picked4 == [2, 3, 4, 5]
+
+    with pytest.raises(RuntimeError, match="Insufficient free GPUs"):
+        select_free_gpus(total_gpus=16, occupied_gpus=occupied | {0, 1, 2, 3, 4, 5}, needed=4)
+
+
+def test_builtin_suites_and_deploy_templates_are_valid_and_sanitized() -> None:
+    suites = list_builtin_suites()
+    assert "qwen4_plan1_plan2" in suites
+    assert "quick_smoke" in suites
+
+    s = load_suite("qwen4_plan1_plan2")
+    assert len(s.gates) == 7
+    assert len(s.scenarios) == 10
+    assert any(sc.arrival_rate_rps == 11.25 for sc in s.scenarios)
+    assert any(sc.cold_jit_check for sc in s.scenarios)
+
+    repo_root = Path(__file__).resolve().parents[1]
+    templates = sorted((repo_root / "profiles" / "templates").glob("*.yaml"))
+    assert len(templates) >= 2
+    for tpl in templates:
+        assert find_privacy_violations(tpl.read_text(encoding="utf-8")) == []
+        prof = load_deploy_profile(tpl)
+        cmd = build_docker_run_cmd(
+            prof,
+            container_name="evalith-test01",
+            gpu_ids=list(range(prof.tp_size)),
+            remote_overlay_dir="/tmp/evalith_test01_overlay",
+            remote_cache_dir="/tmp/evalith_test01_cache",
+            overlay_rel_paths=["worker/zstep_worker/models/qwen4_exp_sail.py"],
+        )
+        assert "CUDA_VISIBLE_DEVICES=" + ",".join(str(i) for i in range(prof.tp_size)) in cmd
+        assert "TRITON_CACHE_DIR=/tmp/evalith_cache/triton_cache_dir" in cmd
+        assert (
+            "/tmp/evalith_test01_overlay/worker/zstep_worker/models/qwen4_exp_sail.py:"
+            "/opt/zstep/worker/zstep_worker/models/qwen4_exp_sail.py:ro"
+        ) in cmd
+
+
+def test_tracked_repo_files_have_zero_privacy_violations() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    for path in list((repo_root / "src").rglob("*.py")) + list((repo_root / "src").rglob("*.json")):
+        assert find_privacy_violations(path.read_text(encoding="utf-8")) == [], str(path)
+
+
+def test_cli_suites_and_scrub_check_commands() -> None:
+    from typer.testing import CliRunner
+
+    from evalith.cli import app
+
+    runner = CliRunner()
+    res_suites = runner.invoke(app, ["suites"])
+    assert res_suites.exit_code == 0, res_suites.output
+    assert "qwen4_plan1_plan2" in res_suites.output
+    assert "quick_smoke" in res_suites.output
+
+    repo_root = Path(__file__).resolve().parents[1]
+    res_scrub = runner.invoke(
+        app,
+        [
+            "scrub-check",
+            str(repo_root / "README.md"),
+            str(repo_root / "AGENTS.md"),
+            str(repo_root / "skills" / "evalith" / "SKILL.md"),
+            str(repo_root / "profiles" / "templates" / "ppu_zw810e_qwen4_tp2.yaml"),
+            str(repo_root / "profiles" / "templates" / "ppu_zw810e_qwen4_tp4.yaml"),
+        ],
+    )
+    assert res_scrub.exit_code == 0, res_scrub.output
+    assert "Privacy scan clean" in res_scrub.output

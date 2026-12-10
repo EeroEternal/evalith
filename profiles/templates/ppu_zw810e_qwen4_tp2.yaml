@@ -1,0 +1,52 @@
+# Copy to profiles/local/ and fill in your local image tag and model host path.
+# Never commit private host IPs, credentials, or internal registry URLs.
+profile_id: ppu_zw810e_qwen4_tp2
+engine: zstep
+hardware: ppu-zw810e
+model: Qwen/Qwen4-35B-A3B
+tp_size: 2
+total_host_gpus: 16
+allowed_gpu_ids: [0, 1, 2, 3, 4, 5, 6, 7]
+docker_image: zstep:qwen4-35b-a3b-zw810e-sail-v1.6.5
+model_host_dir: /path/to/Qwen4-35B-A3B
+model_container_dir: /model
+container_repo_root: /opt/zstep
+serve_port: 18192
+ready_timeout_s: 900
+shm_size: 128g
+env:
+  ZSTEP_BACKEND: sail
+serve_args:
+  - zstep
+  - serve
+  - --host
+  - 0.0.0.0
+  - --port
+  - "18192"
+  - --model-dir
+  - /model
+  - --served-model-name
+  - Qwen/Qwen4-35B-A3B
+  - --world-size
+  - "2"
+  - --python
+  - /usr/local/bin/python3
+  - --worker-root
+  - /opt/zstep/worker
+  - --max-model-len
+  - "1048576"
+  - --max-seqs
+  - "64"
+  - --max-step-tokens
+  - "16384"
+  - --max-prefill-chunk
+  - "16384"
+  - --gpu-memory-utilization
+  - "0.90"
+  - --enable-prefix-caching
+  - --speculative-method
+  - mtp
+  - --num-speculative-tokens
+  - "3"
+  - --ready-timeout-secs
+  - "1800"
