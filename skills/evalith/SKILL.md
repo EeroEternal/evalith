@@ -46,5 +46,6 @@ evalith analyze receipts/ledger.jsonl --target-engine zstep --competitor-engine 
 evalith scrub-check baselines/ <candidate.json> <report.md>
 
 # Archive full raw receipts, logprob dumps, and ledgers to Google Drive (idempotent)
-evalith sync-gdrive receipts/ --folder-name evalith-archive --subdir <hw>/<model>/tp<N>
+# Canonical archive root (`evalith-archive`): https://drive.google.com/drive/folders/1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO
+evalith sync-gdrive receipts/ --folder-id 1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO --subdir <hw>/<model>/tp<N>
 ```

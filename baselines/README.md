@@ -9,6 +9,21 @@ This directory stores **sanitized, version-controlled official baseline receipts
 | **Git Canonical Baselines** | `baselines/<hardware>/<model>/tp<N>/` | Compact official baseline receipts & summary reports for reproducible regression checks | Public Git-tracked; **CI-enforced zero privacy violations** (`find_privacy_violations`) and strict `ReceiptV1` schema validation |
 | **Long-Term Full Archive** | Google Drive (`evalith sync-gdrive`) | Full raw accumulation of all runs, `*_lp.json` logprob fingerprints, append-only `ledger.jsonl`, candidate trial receipts, and reports | Unbounded private cloud storage; idempotent in-place updates via `evalith sync-gdrive` |
 
+## Long-Term Google Drive Archive
+
+- **Archive Root (`evalith-archive`)**: https://drive.google.com/drive/folders/1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO
+- **Folder ID**: `1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO`
+- **TP=2 Initial Archive (`ppu-zw810e/qwen4-35b-a3b/tp2`)**: https://drive.google.com/drive/folders/152io7cNeotVKc2aKr5bYap6UmqpBwRgX
+
+Sync new evaluation receipts and raw logs directly into the canonical Drive root:
+
+```bash
+evalith sync-gdrive receipts/ \
+  --folder-id 1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO \
+  --subdir <hardware>/<model-slug>/tp<N> \
+  --manifest-out receipts/gdrive-sync-manifest.json
+```
+
 ## Naming Convention
 
 ```text

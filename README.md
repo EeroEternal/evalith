@@ -69,8 +69,9 @@ evalith funnel \
 evalith analyze receipts/ledger.jsonl --target-engine zstep --competitor-engine vllm --markdown-out receipts/analysis.md
 
 # 9. Sync full local receipts/logprob/ledger archive to Google Drive (idempotent, preserves file IDs)
+# Canonical archive root: https://drive.google.com/drive/folders/1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO
 evalith sync-gdrive receipts/ \
-  --folder-name evalith-archive \
+  --folder-id 1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO \
   --subdir ppu-zw810e/qwen4-35b-a3b/tp2 \
   --manifest-out receipts/gdrive-sync-manifest.json
 
@@ -90,5 +91,5 @@ evalith scrub-check baselines/
 - `src/evalith/compare.py` — Admission verdict engine, append-only ledger, and privacy-scrubbed PR Markdown renderer.
 - `src/evalith/gdrive_sync.py` — Idempotent Google Drive full-archive sync (`evalith sync-gdrive`) with rate-limit retry and optional scrubbing.
 - `src/evalith/privacy.py` — RFC1918 IP, internal registry, credential, and host-path scrubber.
-- `baselines/` — Git-tracked, `scrub-check`-protected official baseline `ReceiptV1` artifacts and comparison reports.
+- `baselines/` — Git-tracked, `scrub-check`-protected official baseline `ReceiptV1` artifacts and comparison reports. Full long-term archive lives in Google Drive (`evalith-archive`: https://drive.google.com/drive/folders/1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO).
 - `skills/evalith/SKILL.md` — Agent skill for standardized gain verification.
