@@ -14,7 +14,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -58,7 +58,7 @@ class GDriveSyncReport(BaseModel):
     """Structured receipt for an Evalith Google Drive archive sync."""
 
     schema_version: str = "evalith.gdrive_sync.v1"
-    synced_at_utc: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    synced_at_utc: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     root_folder_id: str
     root_folder_name: str | None = None
     target_folder_id: str
