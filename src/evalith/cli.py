@@ -10,6 +10,7 @@ from rich.console import Console
 from rich.table import Table
 
 from evalith import __version__
+from evalith.analyze import analyze_ledger, load_ledger, render_analysis_markdown
 from evalith.client import OpenAIEndpointClient
 from evalith.compare import (
     evaluate_verdict,
@@ -18,7 +19,14 @@ from evalith.compare import (
     save_receipt,
 )
 from evalith.deploy import RemoteDockerSandbox, RemoteHostConfig
+from evalith.funnel import run_multi_fidelity_funnel
 from evalith.gates import run_gate_suite
+from evalith.logprob_probe import (
+    capture_logprob_fingerprint,
+    compare_logprob_fingerprints,
+    load_logprob_fingerprint,
+    save_logprob_fingerprint,
+)
 from evalith.privacy import find_privacy_violations
 from evalith.runner import run_suite_scenarios
 from evalith.schema import (
@@ -263,6 +271,141 @@ def sandbox_run_cmd(
             max_tps_regression=3.0,
             min_tps_gain=1.0,
         )
+
+
+@app.command("logprob-probe")
+def logprob_probe_cmd(
+    endpoint: str = typer.Option(..., "--endpoint", help="OpenAI-compatible base URL."),
+    model: str = typer.Option(..., "--model", help="Served model name."),
+    engine: str = typer.Option("zstep", "--engine"),
+    version: str = typer.Option("dev", "--version"),
+    api_key: str | None = typer.Option(None, "--api-key", envvar="EVALITH_API_KEY"),
+    save_path: Path | None = typer.Option(None, "--save", help="Save captured LogprobFingerprintV1 JSON."),
+    reference: Path | None = typer.Option(None, "--reference", help="Reference LogprobFingerprintV1 JSON."),
+    max_mean_js: float = typer.Option(0.02, "--max-mean-js"),
+    max_token_kl: float = typer.Option(0.25, "--max-token-kl"),
+    min_top1_match: float = typer.Option(0.90, "--min-top1-match"),
+) -> None:
+    """Capture a greedy top-K logprob fingerprint or audit drift against a reference."""
+    client = OpenAIEndpointClient(endpoint, model, api_key=api_key)
+    if not client.check_health():
+        console.print(f"[red]Endpoint unhealthy or unreachable: {endpoint}[/red]")
+        raise typer.Exit(code=2)
+    fp = capture_logprob_fingerprint(client, engine=engine, version=version)
+    if save_path is not None:
+        save_logprob_fingerprint(fp, save_path)
+        console.print(f"[green]Saved logprob fingerprint to {save_path}[/green]")
+    if reference is not None:
+        ref_fp = load_logprob_fingerprint(reference)
+        drift = compare_logprob_fingerprints(
+            fp,
+            ref_fp,
+            max_mean_js=max_mean_js,
+            max_token_kl=max_token_kl,
+            min_top1_match_rate=min_top1_match,
+        )
+        console.print_json(drift.model_dump_json())
+        if not drift.passed:
+            raise typer.Exit(code=1)
+
+
+@app.command("funnel")
+def funnel_cmd(
+    endpoint: str = typer.Option(..., "--endpoint", help="OpenAI-compatible base URL."),
+    model: str = typer.Option(..., "--model", help="Served model name."),
+    suite: str = typer.Option("qwen4_plan1_plan2", "--suite"),
+    engine: str = typer.Option("zstep", "--engine"),
+    version: str = typer.Option("candidate", "--version"),
+    hardware: str = typer.Option("unknown", "--hardware"),
+    tp_size: int = typer.Option(1, "--tp-size", min=1),
+    l0_cmd: str | None = typer.Option(None, "--l0-cmd", help="Optional fast L0 micro/parity shell command."),
+    l1_probe: list[str] = typer.Option(
+        [], "--l1-probe", help="Scenario IDs to run in L1 early-stop probe before full L2."
+    ),
+    l1_min_tps_gain: float = typer.Option(0.0, "--l1-min-tps-gain"),
+    l2_repeats: int = typer.Option(1, "--l2-repeats", min=1, max=10),
+    ref_logprob: Path | None = typer.Option(None, "--ref-logprob", help="Optional L1 LogprobFingerprintV1."),
+    incumbent: Path | None = typer.Option(None, "--incumbent"),
+    competitor: Path | None = typer.Option(None, "--competitor"),
+    save_receipt_path: Path | None = typer.Option(None, "--save-receipt"),
+    ledger_path: Path | None = typer.Option(None, "--ledger"),
+    markdown_out: Path | None = typer.Option(None, "--markdown-out"),
+    api_key: str | None = typer.Option(None, "--api-key", envvar="EVALITH_API_KEY"),
+) -> None:
+    """Run L0 (micro) -> L1 (gates + logprob + probe) -> L2 (full matrix + Bootstrap CI) funnel."""
+    spec = load_suite(suite)
+    run_id = uuid.uuid4().hex[:10]
+    client = OpenAIEndpointClient(endpoint, model, api_key=api_key)
+    if not client.check_health():
+        console.print(f"[red]Endpoint unhealthy or unreachable: {endpoint}[/red]")
+        raise typer.Exit(code=2)
+
+    inc_rec = load_receipt(incumbent) if incumbent is not None else None
+    comp_rec = load_receipt(competitor) if competitor is not None else None
+    ref_lp = load_logprob_fingerprint(ref_logprob) if ref_logprob is not None else None
+
+    res = run_multi_fidelity_funnel(
+        client,
+        spec,
+        EngineFingerprint(
+            engine=engine,
+            version=version,
+            model=model,
+            hardware=hardware,
+            tp_size=tp_size,
+        ),
+        run_id=run_id,
+        l0_micro_cmd=l0_cmd,
+        l1_probe_ids=l1_probe or None,
+        l1_min_tps_gain_pct=l1_min_tps_gain,
+        incumbent=inc_rec,
+        competitor=comp_rec,
+        ref_logprob_fp=ref_lp,
+        l2_repeats=l2_repeats,
+    )
+    if res.l2_receipt is not None and save_receipt_path is not None:
+        save_receipt(res.l2_receipt, save_receipt_path, ledger_path=ledger_path)
+    if res.l2_receipt is not None and res.l2_verdict is not None:
+        md = render_markdown_report(
+            res.l2_receipt, res.l2_verdict, incumbent=inc_rec, competitor=comp_rec
+        )
+        if markdown_out is not None:
+            markdown_out.parent.mkdir(parents=True, exist_ok=True)
+            markdown_out.write_text(md, encoding="utf-8")
+    console.print_json(res.model_dump_json())
+    if res.status == VerdictStatus.REJECTED:
+        raise typer.Exit(code=1)
+
+
+@app.command("analyze")
+def analyze_cmd(
+    ledger: Path = typer.Argument(..., help="JSONL ledger file or directory of ReceiptV1 JSONs."),
+    target_engine: str = typer.Option("zstep", "--target-engine"),
+    competitor_engine: str = typer.Option("vllm", "--competitor-engine"),
+    tps_reg_pct: float = typer.Option(5.0, "--tps-reg-pct"),
+    ttft_reg_pct: float = typer.Option(15.0, "--ttft-reg-pct"),
+    min_scaling_eff: float = typer.Option(0.55, "--min-scaling-eff"),
+    json_out: Path | None = typer.Option(None, "--json-out"),
+    markdown_out: Path | None = typer.Option(None, "--markdown-out"),
+) -> None:
+    """Second-order ledger distillation: regressions, TP scaling anomalies, ROI map, failure clusters."""
+    receipts = load_ledger(ledger)
+    report = analyze_ledger(
+        receipts,
+        target_engine=target_engine,
+        competitor_engine=competitor_engine,
+        tps_regression_threshold_pct=tps_reg_pct,
+        ttft_regression_threshold_pct=ttft_reg_pct,
+        min_scaling_efficiency=min_scaling_eff,
+    )
+    md = render_analysis_markdown(report)
+    console.print(md)
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    if markdown_out is not None:
+        markdown_out.parent.mkdir(parents=True, exist_ok=True)
+        markdown_out.write_text(md, encoding="utf-8")
 
 
 @app.command("scrub-check")

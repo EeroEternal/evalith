@@ -31,6 +31,17 @@ evalith run \
   --save-receipt <candidate.json> \
   --markdown-out <report.md>
 
+# Multi-fidelity early-stopping funnel (L0 micro -> L1 gates/logprob/probe -> L2 full + 95% CI)
+evalith funnel \
+  --endpoint http://127.0.0.1:18192 --model <model> \
+  --l1-probe p1_8k_0pct_c31 --l1-probe p1_32k_0pct_c16 \
+  --ref-logprob <bf16_lp.json> --l2-repeats 2 \
+  --incumbent <incumbent.json> --competitor <competitor.json> \
+  --save-receipt <candidate.json> --ledger receipts/ledger.jsonl --markdown-out <report.md>
+
+# Second-order ledger analysis (regressions, TP scaling anomalies, ROI targets, failure clusters)
+evalith analyze receipts/ledger.jsonl --target-engine zstep --competitor-engine vllm
+
 # Verify privacy cleanliness before attaching to PR
 evalith scrub-check <candidate.json> <report.md>
 ```

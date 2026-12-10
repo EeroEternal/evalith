@@ -24,6 +24,8 @@ class ChatCompletionResult:
     wall_s: float = 0.0
     content: str = ""
     reasoning_content: str = ""
+    token_logprobs: list[dict[str, float]] = field(default_factory=list)
+    tokens: list[str] = field(default_factory=list)
     error: str = ""
 
     @property
@@ -74,6 +76,8 @@ class OpenAIEndpointClient:
         temperature: float = 0.0,
         stream: bool = True,
         ignore_eos: bool = False,
+        logprobs: bool = False,
+        top_logprobs: int = 5,
     ) -> ChatCompletionResult:
         payload: dict[str, object] = {
             "model": self.model,
@@ -84,6 +88,9 @@ class OpenAIEndpointClient:
         }
         if ignore_eos:
             payload["ignore_eos"] = True
+        if logprobs:
+            payload["logprobs"] = True
+            payload["top_logprobs"] = top_logprobs
         if stream:
             payload["stream_options"] = {"include_usage": True}
 
@@ -140,6 +147,7 @@ class OpenAIEndpointClient:
         cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0
         out_toks = int(usage.get("completion_tokens", 0) or 0)
         in_toks = int(usage.get("prompt_tokens", 0) or 0)
+        tokens, token_logprobs = _extract_choice_logprobs(choice)
         return ChatCompletionResult(
             ok=200 <= status < 300,
             status_code=status,
@@ -151,6 +159,8 @@ class OpenAIEndpointClient:
             wall_s=wall_s,
             content=str(msg.get("content") or ""),
             reasoning_content=str(msg.get("reasoning_content") or ""),
+            token_logprobs=token_logprobs,
+            tokens=tokens,
         )
 
     def _execute_streaming(
@@ -221,3 +231,28 @@ class OpenAIEndpointClient:
             content="".join(content_parts),
             reasoning_content="".join(reasoning_parts),
         )
+
+
+def _extract_choice_logprobs(choice: dict) -> tuple[list[str], list[dict[str, float]]]:
+    """Extract per-token chosen text and top-K logprob dicts from an OpenAI choice object."""
+    lp_obj = choice.get("logprobs")
+    if not isinstance(lp_obj, dict):
+        return [], []
+    entries = lp_obj.get("content")
+    if not isinstance(entries, list):
+        return [], []
+    tokens: list[str] = []
+    top_maps: list[dict[str, float]] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        tok = str(item.get("token") or "")
+        tokens.append(tok)
+        m: dict[str, float] = {}
+        if item.get("logprob") is not None:
+            m[tok] = float(item["logprob"])
+        for alt in item.get("top_logprobs") or []:
+            if isinstance(alt, dict) and alt.get("token") is not None and alt.get("logprob") is not None:
+                m[str(alt["token"])] = float(alt["logprob"])
+        top_maps.append(m)
+    return tokens, top_maps

@@ -8,6 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+EVALITH_VERSION = "0.2.0"
+
 
 class VerdictStatus(str, Enum):
     ACCEPTED = "ACCEPTED"
@@ -137,11 +139,34 @@ class ColdJitFinding(BaseModel):
     message: str
 
 
+class LogprobDriftResult(BaseModel):
+    """High-sensitivity token distribution drift check (for lossless/quantized verification)."""
+
+    passed: bool
+    num_prompts: int = 0
+    num_tokens_compared: int = 0
+    exact_top1_match_rate: float = 1.0
+    mean_js_divergence: float = 0.0
+    max_token_kl: float = 0.0
+    mean_abs_logprob_diff: float = 0.0
+    reason: str = ""
+
+
+class BootstrapInterval(BaseModel):
+    """Non-parametric bootstrap confidence interval for repeated-run gain estimation."""
+
+    metric: str
+    mean_pct: float
+    ci95_low_pct: float
+    ci95_high_pct: float
+    statistically_significant: bool
+
+
 class ReceiptV1(BaseModel):
     """Immutable, sanitized Receipt v1 contract shared between evalith and evolith."""
 
     schema_version: Literal["evalith.receipt.v1"] = "evalith.receipt.v1"
-    evalith_version: str = "0.1.0"
+    evalith_version: str = "0.2.0"
     run_id: str
     created_at_utc: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -151,6 +176,7 @@ class ReceiptV1(BaseModel):
     gates: GateSuiteResult
     scenarios: list[ScenarioMetrics] = Field(default_factory=list)
     cold_jit_findings: list[ColdJitFinding] = Field(default_factory=list)
+    logprob_drift: LogprobDriftResult | None = None
     notes: str = ""
 
     def scenario_map(self) -> dict[str, ScenarioMetrics]:

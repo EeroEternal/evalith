@@ -53,13 +53,30 @@ evalith sandbox-run \
 evalith compare receipts/candidate_tp2.json \
   --incumbent receipts/zstep_v1.6.5_tp2.json \
   --competitor receipts/vllm_0.34_tp2.json
+
+# 6. Capture a BF16 top-K logprob reference & audit quantization/kernel drift
+evalith logprob-probe --endpoint http://127.0.0.1:18192 --model Qwen/Qwen4-35B-A3B --save receipts/bf16_lp.json
+evalith logprob-probe --endpoint http://127.0.0.1:18192 --model Qwen/Qwen4-35B-A3B --reference receipts/bf16_lp.json
+
+# 7. Run L0 -> L1 -> L2 multi-fidelity early-stopping funnel with Bootstrap 95% CI
+evalith funnel \
+  --endpoint http://127.0.0.1:18192 --model Qwen/Qwen4-35B-A3B \
+  --l1-probe p1_8k_0pct_c31 --l1-probe p1_32k_0pct_c16 \
+  --ref-logprob receipts/bf16_lp.json --l2-repeats 2 \
+  --incumbent receipts/zstep_v1.6.5_tp2.json --save-receipt receipts/candidate.json --ledger receipts/ledger.jsonl
+
+# 8. Second-order ledger distillation (version regressions, TP scaling anomalies, ROI targets, failure clusters)
+evalith analyze receipts/ledger.jsonl --target-engine zstep --competitor-engine vllm --markdown-out receipts/analysis.md
 ```
 
 ## Architecture
 
-- `src/evalith/schema.py` — Frozen `ReceiptV1` (`evalith.receipt.v1`), `ComparisonVerdict` (`evalith.verdict.v1`), `SuiteSpec`, `DeployProfileSpec`.
+- `src/evalith/schema.py` — Frozen `ReceiptV1` (`evalith.receipt.v1`), `ComparisonVerdict`, `LogprobDriftResult`, `BootstrapInterval`, `SuiteSpec`, `DeployProfileSpec`.
 - `src/evalith/gates.py` — Fail-stop greedy, repeated-filler needle, long-context needle, and concurrent misaligned APC gates.
+- `src/evalith/logprob_probe.py` — High-sensitivity greedy top-K logprob fingerprinting (JS/KL divergence & top-1 match rate).
 - `src/evalith/runner.py` — Auto-calibrated workload matrix runner (concurrency & RPS sweeps, prefix-cache hit warmup, cold-JIT detector).
+- `src/evalith/funnel.py` — Multi-fidelity L0 -> L1 -> L2 early-stopping funnel + non-parametric Bootstrap 95% CI.
+- `src/evalith/analyze.py` — Second-order ledger distillation (longitudinal regressions, cross-TP scaling audit, regime ROI ranker, failure clustering).
 - `src/evalith/deploy.py` — Safe remote Docker overlay sandbox with free-GPU detection and `try/finally` cleanup.
 - `src/evalith/compare.py` — Admission verdict engine, append-only ledger, and privacy-scrubbed PR Markdown renderer.
 - `src/evalith/privacy.py` — RFC1918 IP, internal registry, credential, and host-path scrubber.
