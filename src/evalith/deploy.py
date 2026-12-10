@@ -309,6 +309,7 @@ class RemoteDockerSandbox:
         if self._own_cache_dir:
             rm_dirs.append(shlex.quote(self.remote_cache_dir))
         self._ssh(
+            f"docker stop -t 15 {cname} 2>/dev/null || true; "
             f"docker rm -f {cname} 2>/dev/null || true; rm -rf {' '.join(rm_dirs)}",
             check=False,
         )

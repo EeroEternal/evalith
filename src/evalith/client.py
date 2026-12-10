@@ -158,7 +158,7 @@ class OpenAIEndpointClient:
             tpot_ms=(wall_s * 1000.0 / max(out_toks - 1, 1)) if out_toks > 1 else 0.0,
             wall_s=wall_s,
             content=str(msg.get("content") or ""),
-            reasoning_content=str(msg.get("reasoning_content") or ""),
+            reasoning_content=str(msg.get("reasoning_content") or msg.get("reasoning") or ""),
             token_logprobs=token_logprobs,
             tokens=tokens,
         )
@@ -190,7 +190,7 @@ class OpenAIEndpointClient:
                 if choices:
                     delta = choices[0].get("delta") or {}
                     c_piece = delta.get("content") or ""
-                    r_piece = delta.get("reasoning_content") or ""
+                    r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
                     if c_piece or r_piece:
                         now = time.perf_counter()
                         if t_first is None:
