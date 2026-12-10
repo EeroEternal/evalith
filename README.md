@@ -2,7 +2,15 @@
 
 **Independent, engine-agnostic LLM inference gain evaluator and fail-stop correctness judge.**
 
-Evalith serves as the trusted evaluator ("裁判") separated from inference optimizers (`evolith`) and serving engines (`zstep`, `XEngine`, `vLLM`, `SGLang`, or any OpenAI-compatible server).
+Evalith serves as the trusted evaluator ("裁判") separated from inference optimizers ([`evolith`](https://github.com/EeroEternal/evolith)) and serving engines ([`zstep`](https://github.com/EeroEternal/zstep), [`XEngine`](https://github.com/EeroEternal/XEngine), `vLLM`, `SGLang`, or any OpenAI-compatible server).
+
+## Related Repositories & Archives
+
+- **Evaluator (this repo)**: [`EeroEternal/evalith`](https://github.com/EeroEternal/evalith)
+- **Self-Evolving Optimizer**: [`EeroEternal/evolith`](https://github.com/EeroEternal/evolith)
+- **Serving Engines**: [`EeroEternal/zstep`](https://github.com/EeroEternal/zstep) · [`EeroEternal/XEngine`](https://github.com/EeroEternal/XEngine)
+- **Evalith Full Benchmark Archive (Google Drive)**: https://drive.google.com/drive/folders/1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO
+- **Evolith RSI Evidence Archive (Google Drive)**: https://drive.google.com/drive/folders/1iKYeTEqklUeSbzb6sitYEpdDwwg1CO_0
 
 ## Why Evalith Exists
 
