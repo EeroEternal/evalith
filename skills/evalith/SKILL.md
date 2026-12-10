@@ -42,6 +42,9 @@ evalith funnel \
 # Second-order ledger analysis (regressions, TP scaling anomalies, ROI targets, failure clusters)
 evalith analyze receipts/ledger.jsonl --target-engine zstep --competitor-engine vllm
 
-# Verify privacy cleanliness before attaching to PR
-evalith scrub-check <candidate.json> <report.md>
+# Verify privacy cleanliness before attaching to PR or committing to baselines/
+evalith scrub-check baselines/ <candidate.json> <report.md>
+
+# Archive full raw receipts, logprob dumps, and ledgers to Google Drive (idempotent)
+evalith sync-gdrive receipts/ --folder-name evalith-archive --subdir <hw>/<model>/tp<N>
 ```

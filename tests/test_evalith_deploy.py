@@ -73,6 +73,35 @@ def test_tracked_repo_files_have_zero_privacy_violations() -> None:
         assert find_privacy_violations(path.read_text(encoding="utf-8")) == [], str(path)
 
 
+def test_baselines_directory_is_scrubbed_and_schema_valid() -> None:
+    from evalith.logprob_probe import LogprobFingerprintV1
+    from evalith.schema import ReceiptV1
+
+    repo_root = Path(__file__).resolve().parents[1]
+    baselines_dir = repo_root / "baselines"
+    assert baselines_dir.is_dir(), "baselines/ directory must exist"
+
+    tracked_files = sorted(
+        p for p in baselines_dir.rglob("*") if p.is_file() and not p.name.startswith(".")
+    )
+    json_files = [p for p in tracked_files if p.suffix.lower() == ".json"]
+    assert len(json_files) >= 1, "baselines/ must include at least one official ReceiptV1 JSON"
+
+    for path in tracked_files:
+        text = path.read_text(encoding="utf-8")
+        violations = find_privacy_violations(text)
+        assert violations == [], f"Privacy violation in baseline artifact {path}: {violations}"
+
+    for jpath in json_files:
+        raw = jpath.read_text(encoding="utf-8")
+        try:
+            rec = ReceiptV1.model_validate_json(raw)
+            assert rec.schema_version == "evalith.receipt.v1"
+        except Exception:
+            fp = LogprobFingerprintV1.model_validate_json(raw)
+            assert fp.schema_version == "evalith.logprob_fp.v1"
+
+
 def test_cli_suites_and_scrub_check_commands() -> None:
     from typer.testing import CliRunner
 

@@ -12,5 +12,6 @@ receipts/*.json
 receipts/*.jsonl
 receipts/*.md
 !receipts/.gitkeep
+gdrive-sync-manifest.json
 profiles/local/
 .DS_Store

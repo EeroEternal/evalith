@@ -67,6 +67,15 @@ evalith funnel \
 
 # 8. Second-order ledger distillation (version regressions, TP scaling anomalies, ROI targets, failure clusters)
 evalith analyze receipts/ledger.jsonl --target-engine zstep --competitor-engine vllm --markdown-out receipts/analysis.md
+
+# 9. Sync full local receipts/logprob/ledger archive to Google Drive (idempotent, preserves file IDs)
+evalith sync-gdrive receipts/ \
+  --folder-name evalith-archive \
+  --subdir ppu-zw810e/qwen4-35b-a3b/tp2 \
+  --manifest-out receipts/gdrive-sync-manifest.json
+
+# 10. Scan baselines/ or PR reports for privacy leaks
+evalith scrub-check baselines/
 ```
 
 ## Architecture
@@ -79,5 +88,7 @@ evalith analyze receipts/ledger.jsonl --target-engine zstep --competitor-engine 
 - `src/evalith/analyze.py` — Second-order ledger distillation (longitudinal regressions, cross-TP scaling audit, regime ROI ranker, failure clustering).
 - `src/evalith/deploy.py` — Safe remote Docker overlay sandbox with free-GPU detection and `try/finally` cleanup.
 - `src/evalith/compare.py` — Admission verdict engine, append-only ledger, and privacy-scrubbed PR Markdown renderer.
+- `src/evalith/gdrive_sync.py` — Idempotent Google Drive full-archive sync (`evalith sync-gdrive`) with rate-limit retry and optional scrubbing.
 - `src/evalith/privacy.py` — RFC1918 IP, internal registry, credential, and host-path scrubber.
+- `baselines/` — Git-tracked, `scrub-check`-protected official baseline `ReceiptV1` artifacts and comparison reports.
 - `skills/evalith/SKILL.md` — Agent skill for standardized gain verification.

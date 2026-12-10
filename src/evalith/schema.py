@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-EVALITH_VERSION = "0.2.0"
+EVALITH_VERSION = "0.3.0"
 
 
 class VerdictStatus(str, Enum):
@@ -166,7 +166,7 @@ class ReceiptV1(BaseModel):
     """Immutable, sanitized Receipt v1 contract shared between evalith and evolith."""
 
     schema_version: Literal["evalith.receipt.v1"] = "evalith.receipt.v1"
-    evalith_version: str = "0.2.0"
+    evalith_version: str = EVALITH_VERSION
     run_id: str
     created_at_utc: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")

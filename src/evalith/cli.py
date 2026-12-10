@@ -21,6 +21,7 @@ from evalith.compare import (
 from evalith.deploy import RemoteDockerSandbox, RemoteHostConfig
 from evalith.funnel import run_multi_fidelity_funnel
 from evalith.gates import run_gate_suite
+from evalith.gdrive_sync import GDriveArchiveSync
 from evalith.logprob_probe import (
     capture_logprob_fingerprint,
     compare_logprob_fingerprints,
@@ -408,20 +409,92 @@ def analyze_cmd(
         markdown_out.write_text(md, encoding="utf-8")
 
 
+@app.command("sync-gdrive")
+def sync_gdrive_cmd(
+    source: Path = typer.Argument(..., help="Local file or receipts directory to archive."),
+    folder_id: str | None = typer.Option(
+        None,
+        "--folder-id",
+        envvar="EVALITH_GDRIVE_FOLDER_ID",
+        help="Existing Google Drive root folder ID (auto-creates --folder-name if omitted).",
+    ),
+    folder_name: str = typer.Option(
+        "evalith-archive",
+        "--folder-name",
+        envvar="EVALITH_GDRIVE_FOLDER_NAME",
+        help="Root folder name in Google Drive when --folder-id is not supplied.",
+    ),
+    subdir: str | None = typer.Option(
+        None,
+        "--subdir",
+        help="Nested Drive subdirectory path, e.g. ppu-zw810e/qwen4-35b-a3b/tp2.",
+    ),
+    scrub: bool = typer.Option(
+        False,
+        "--scrub",
+        help="Redact private IPs/paths in text artifacts before upload (originals untouched).",
+    ),
+    manifest_out: Path | None = typer.Option(
+        None,
+        "--manifest-out",
+        help="Optional local JSON manifest recording Drive folder IDs and synced files.",
+    ),
+    gdrive_bin: str = typer.Option("gdrive", "--gdrive-bin", help="Path to gdrive CLI binary."),
+) -> None:
+    """Idempotently archive local receipts, logprob dumps, ledgers, and reports to Google Drive."""
+    syncer = GDriveArchiveSync(
+        root_folder_id=folder_id,
+        root_folder_name=folder_name,
+        gdrive_bin=gdrive_bin,
+    )
+
+    def _on_file(action: str, rel_name: str, size_bytes: int) -> None:
+        style = "green" if action == "uploaded" else "cyan"
+        console.print(f"[{style}]{action:8s}[/{style}] {rel_name} ({size_bytes:,} B)")
+
+    report = syncer.sync_tree(
+        source,
+        remote_subdir=subdir,
+        scrub=scrub,
+        manifest_path=manifest_out,
+        progress_cb=_on_file,
+    )
+    console.print(
+        f"[bold green]Synced to Google Drive:[/bold green] {report.target_folder_url}\n"
+        f"  uploaded={len(report.uploaded_files)} updated={len(report.updated_files)} "
+        f"skipped={len(report.skipped_files)} errors={len(report.errors)} "
+        f"bytes={report.total_bytes:,}"
+    )
+    if report.errors:
+        for err in report.errors:
+            console.print(f"[red]ERROR: {err}[/red]")
+        raise typer.Exit(code=1)
+
+
 @app.command("scrub-check")
 def scrub_check_cmd(
-    paths: list[Path] = typer.Argument(..., help="Files to scan for private IPs/registries/paths."),
+    paths: list[Path] = typer.Argument(
+        ..., help="Files or directories to scan for private IPs/registries/paths."
+    ),
 ) -> None:
     """Fail with exit code 1 if any file leaks private IPs, registries, credentials, or paths."""
-    found = 0
+    targets: list[Path] = []
     for path in paths:
-        violations = find_privacy_violations(path.read_text(encoding="utf-8"))
+        if path.is_dir():
+            targets.extend(
+                sorted(p for p in path.rglob("*") if p.is_file() and not p.name.startswith("."))
+            )
+        else:
+            targets.append(path)
+    found = 0
+    for path in targets:
+        violations = find_privacy_violations(path.read_text(encoding="utf-8", errors="replace"))
         for v in violations:
             console.print(f"[red]{path}: {v}[/red]")
             found += 1
     if found:
         raise typer.Exit(code=1)
-    console.print(f"[green]Privacy scan clean across {len(paths)} file(s).[/green]")
+    console.print(f"[green]Privacy scan clean across {len(targets)} file(s).[/green]")
 
 
 def _print_gate_table(res: GateSuiteResult) -> None:

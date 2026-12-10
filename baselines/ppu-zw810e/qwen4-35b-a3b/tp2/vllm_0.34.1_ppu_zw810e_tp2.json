@@ -1,0 +1,106 @@
+{
+  "schema_version": "evalith.receipt.v1",
+  "evalith_version": "0.2.0",
+  "run_id": "73e6a60b07",
+  "created_at_utc": "2026-12-10T16:24:41+00:00",
+  "suite_id": "qwen4_plan1_plan2",
+  "fingerprint": {
+    "engine": "vllm",
+    "version": "0.34.1.dev1",
+    "model": "Qwen/Qwen4-35B-A3B",
+    "hardware": "ppu-zw810e",
+    "tp_size": 2,
+    "extra_flags": {}
+  },
+  "gates": {
+    "passed": false,
+    "cases": [
+      {
+        "case_id": "greedy_math",
+        "kind": "greedy_exact",
+        "passed": true,
+        "prompt_tokens": 37,
+        "cached_tokens": 0,
+        "completion_tokens": 56,
+        "elapsed_s": 0.377,
+        "reason": "",
+        "sample_excerpt": "1591"
+      },
+      {
+        "case_id": "greedy_factual",
+        "kind": "greedy_exact",
+        "passed": true,
+        "prompt_tokens": 34,
+        "cached_tokens": 0,
+        "completion_tokens": 17,
+        "elapsed_s": 0.163,
+        "reason": "",
+        "sample_excerpt": "Paris"
+      },
+      {
+        "case_id": "needle_4k_repeated_cold",
+        "kind": "needle_repeated_cold",
+        "passed": true,
+        "prompt_tokens": 4822,
+        "cached_tokens": 0,
+        "completion_tokens": 68,
+        "elapsed_s": 3.284,
+        "reason": "",
+        "sample_excerpt": "739184"
+      },
+      {
+        "case_id": "needle_4k_repeated_warm_apc",
+        "kind": "needle_repeated_warm_apc",
+        "passed": false,
+        "prompt_tokens": 4816,
+        "cached_tokens": 0,
+        "completion_tokens": 203,
+        "elapsed_s": 1.296,
+        "reason": "cached_tokens=0 < 2048",
+        "sample_excerpt": "The 6-digit vault passcode stated in the text is **739184**.\n\nIt appears in the line: \"IMPORTANT SECRET CODE: The vault passcode is 739184.\" — embedded in the middle of the repeate"
+      },
+      {
+        "case_id": "needle_32k_long_cold",
+        "kind": "needle_long_cold",
+        "passed": true,
+        "prompt_tokens": 36027,
+        "cached_tokens": 0,
+        "completion_tokens": 256,
+        "elapsed_s": 4.329,
+        "reason": "",
+        "sample_excerpt": "The reactor alpha key given in the document is **842917**.\n\nIt appears as a single line embedded in the middle of the telemetry log stream: \"CRITICAL OVERRIDE KEY: The reactor alph"
+      },
+      {
+        "case_id": "needle_32k_long_warm_apc",
+        "kind": "needle_long_warm_apc",
+        "passed": false,
+        "prompt_tokens": 36025,
+        "cached_tokens": 0,
+        "completion_tokens": 256,
+        "elapsed_s": 1.683,
+        "reason": "missing '842917'; cached_tokens=0 < 16384",
+        "sample_excerpt": "I can tell you what's in the text, but I'd flag something about it first.\n\n**What the log"
+      },
+      {
+        "case_id": "misaligned_concurrent_apc",
+        "kind": "misaligned_concurrent_apc",
+        "passed": false,
+        "prompt_tokens": 6206,
+        "cached_tokens": 0,
+        "completion_tokens": 67,
+        "elapsed_s": 0.669,
+        "reason": "cached_tokens=0 < 2048",
+        "sample_excerpt": "519283"
+      }
+    ],
+    "failed_case_ids": [
+      "needle_4k_repeated_warm_apc",
+      "needle_32k_long_warm_apc",
+      "misaligned_concurrent_apc"
+    ]
+  },
+  "scenarios": [],
+  "cold_jit_findings": [],
+  "logprob_drift": null,
+  "notes": ""
+}

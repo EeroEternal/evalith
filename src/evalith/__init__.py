@@ -22,6 +22,7 @@ __version__ = EVALITH_VERSION
 
 from evalith.analyze import AnalysisReportV1, analyze_ledger, load_ledger, render_analysis_markdown
 from evalith.funnel import FunnelResultV1, bootstrap_gain_ci, run_multi_fidelity_funnel
+from evalith.gdrive_sync import GDriveArchiveSync, GDriveSyncReport
 from evalith.logprob_probe import (
     LogprobFingerprintV1,
     capture_logprob_fingerprint,
@@ -39,6 +40,8 @@ __all__ = [
     "FunnelResultV1",
     "GateCaseResult",
     "GateSuiteResult",
+    "GDriveArchiveSync",
+    "GDriveSyncReport",
     "LogprobDriftResult",
     "LogprobFingerprintV1",
     "ReceiptV1",
