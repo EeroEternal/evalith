@@ -6,7 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from evalith.deploy import build_docker_run_cmd, parse_occupied_gpu_ids, select_free_gpus
+from evalith.deploy import (
+    RemoteHostConfig,
+    build_docker_run_cmd,
+    build_ssh_tunnel_cmd,
+    parse_occupied_gpu_ids,
+    select_free_gpus,
+)
 from evalith.privacy import find_privacy_violations
 from evalith.suites import list_builtin_suites, load_deploy_profile, load_suite
 
@@ -123,7 +129,38 @@ def test_cli_suites_and_scrub_check_commands() -> None:
             str(repo_root / "skills" / "evalith" / "SKILL.md"),
             str(repo_root / "profiles" / "templates" / "ppu_zw810e_qwen4_tp2.yaml"),
             str(repo_root / "profiles" / "templates" / "ppu_zw810e_qwen4_tp4.yaml"),
+            str(repo_root / "profiles" / "templates" / "sm120_rtx5090_qwen4_fp8_tp2.yaml"),
         ],
     )
     assert res_scrub.exit_code == 0, res_scrub.output
     assert "Privacy scan clean" in res_scrub.output
+
+
+def test_sm120_docker_gpus_and_ssh_tunnel_cmd() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    prof = load_deploy_profile(
+        repo_root / "profiles" / "templates" / "sm120_rtx5090_qwen4_fp8_tp2.yaml"
+    )
+    assert prof.docker_gpus is True
+    cmd = build_docker_run_cmd(
+        prof,
+        container_name="evalith-sm120",
+        gpu_ids=[2, 3],
+        remote_overlay_dir="/tmp/evalith_sm120_overlay",
+        remote_cache_dir="/tmp/evalith_sm120_cache",
+        overlay_rel_paths=[],
+    )
+    gpu_flag_idx = cmd.index("--gpus")
+    assert cmd[gpu_flag_idx + 1] == "device=2,3"
+    assert "CUDA_VISIBLE_DEVICES=2,3" in cmd
+
+    tunnel = build_ssh_tunnel_cmd(
+        RemoteHostConfig(host="gpu.example.invalid", user="bench", port=60001),
+        local_port=28192,
+        remote_port=18192,
+    )
+    assert "-N" in tunnel
+    assert "ExitOnForwardFailure=yes" in tunnel
+    assert "127.0.0.1:28192:127.0.0.1:18192" in tunnel
+    assert "60001" in tunnel
+    assert tunnel[-1] == "bench@gpu.example.invalid"

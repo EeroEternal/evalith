@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import socket
 import subprocess
 import time
 from dataclasses import dataclass
@@ -118,6 +119,46 @@ def build_ssh_cmd(host_cfg: RemoteHostConfig) -> list[str]:
     return cmd
 
 
+def _pick_free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def build_ssh_tunnel_cmd(
+    host_cfg: RemoteHostConfig,
+    *,
+    local_port: int,
+    remote_port: int,
+) -> list[str]:
+    """Construct a non-interactive SSH local port-forwarding command for NAT-behind GPU hosts."""
+    cmd: list[str] = []
+    if host_cfg.password_env and os.environ.get(host_cfg.password_env):
+        cmd.extend(["sshpass", "-e"])
+    cmd.extend(
+        [
+            "ssh",
+            "-N",
+            "-p",
+            str(host_cfg.port),
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "ConnectTimeout=20",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-L",
+            f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
+            f"{host_cfg.user}@{host_cfg.host}",
+        ]
+    )
+    return cmd
+
+
 def build_docker_run_cmd(
     profile: DeployProfileSpec,
     *,
@@ -142,13 +183,19 @@ def build_docker_run_cmd(
         "--shm-size",
         profile.shm_size,
         "--privileged",
-        "-e",
-        f"CUDA_VISIBLE_DEVICES={gpu_csv}",
-        "-e",
-        f"NVIDIA_VISIBLE_DEVICES={gpu_csv}",
-        "-e",
-        f"HGGC_VISIBLE_DEVICES={gpu_csv}",
     ]
+    if profile.docker_gpus:
+        cmd.extend(["--gpus", f"device={gpu_csv}"])
+    cmd.extend(
+        [
+            "-e",
+            f"CUDA_VISIBLE_DEVICES={gpu_csv}",
+            "-e",
+            f"NVIDIA_VISIBLE_DEVICES={gpu_csv}",
+            "-e",
+            f"HGGC_VISIBLE_DEVICES={gpu_csv}",
+        ]
+    )
     for cache_key in profile.cache_env_keys:
         sub = cache_key.lower()
         cmd.extend(["-e", f"{cache_key}=/tmp/evalith_cache/{sub}"])
@@ -184,6 +231,7 @@ class RemoteDockerSandbox:
         overlay_files: list[str] | None = None,
         keep_container: bool = False,
         persist_cache_dir: str | None = None,
+        ssh_tunnel: bool = False,
     ) -> None:
         self.host_cfg = host_cfg
         self.profile = profile
@@ -191,11 +239,20 @@ class RemoteDockerSandbox:
         self.overlay_repo = overlay_repo
         self.overlay_files = overlay_files
         self.keep_container = keep_container
+        self.ssh_tunnel = ssh_tunnel
         self.container_name = f"evalith-{run_id}"
         self.remote_overlay_dir = f"/tmp/evalith_{run_id}_overlay"
         self.remote_cache_dir = persist_cache_dir or f"/tmp/evalith_{run_id}_cache"
         self._own_cache_dir = persist_cache_dir is None
         self.allocated_gpus: list[int] = []
+        self._tunnel_proc: subprocess.Popen[bytes] | None = None
+        self.local_tunnel_port: int | None = None
+
+    @property
+    def endpoint_url(self) -> str:
+        if self.ssh_tunnel and self.local_tunnel_port is not None:
+            return f"http://127.0.0.1:{self.local_tunnel_port}"
+        return f"http://{self.host_cfg.host}:{self.profile.serve_port}"
 
     def _run_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -276,7 +333,36 @@ class RemoteDockerSandbox:
         )
         self._ssh(" ".join(shlex.quote(tok) for tok in docker_cmd), check=True)
         self._wait_ready()
+        if self.ssh_tunnel:
+            self._start_ssh_tunnel()
         return self
+
+    def _start_ssh_tunnel(self) -> None:
+        local_port = _pick_free_local_port()
+        cmd = build_ssh_tunnel_cmd(
+            self.host_cfg,
+            local_port=local_port,
+            remote_port=self.profile.serve_port,
+        )
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=self._run_env(),
+        )
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                raise RuntimeError(f"SSH tunnel exited prematurely ({proc.returncode}): {err.strip()}")
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                if probe.connect_ex(("127.0.0.1", local_port)) == 0:
+                    self._tunnel_proc = proc
+                    self.local_tunnel_port = local_port
+                    return
+            time.sleep(0.25)
+        proc.terminate()
+        raise TimeoutError(f"SSH tunnel on 127.0.0.1:{local_port} did not open within 15s")
 
     def _wait_ready(self) -> None:
         deadline = time.monotonic() + self.profile.ready_timeout_s
@@ -302,6 +388,14 @@ class RemoteDockerSandbox:
         )
 
     def __exit__(self, exc_type, exc, tb) -> None:
+        if self._tunnel_proc is not None:
+            self._tunnel_proc.terminate()
+            try:
+                self._tunnel_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._tunnel_proc.kill()
+            self._tunnel_proc = None
+            self.local_tunnel_port = None
         if self.keep_container:
             return
         cname = shlex.quote(self.container_name)
