@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-EVALITH_VERSION = "0.3.0"
+EVALITH_VERSION = "0.4.0"
 
 
 class VerdictStatus(str, Enum):
@@ -59,6 +59,7 @@ class GateCaseResult(BaseModel):
     elapsed_s: float = 0.0
     reason: str = ""
     sample_excerpt: str = ""
+    apc_telemetry_status: Literal["reported", "inferred_speedup", "unverified", "n/a"] = "n/a"
 
 
 class GateSuiteResult(BaseModel):
@@ -139,16 +140,30 @@ class ColdJitFinding(BaseModel):
     message: str
 
 
+class TelemetryAnomaly(BaseModel):
+    """Detected streaming telemetry defect (e.g., missed reasoning delta or buffered SSE)."""
+
+    scenario_id: str
+    code: Literal["TPOT_NEAR_ZERO", "TTFT_DOMINATES_WALL", "ZERO_OUTPUT_TOKENS"]
+    message: str
+    source: Literal["candidate", "incumbent", "competitor"] = "candidate"
+
+
 class LogprobDriftResult(BaseModel):
     """High-sensitivity token distribution drift check (for lossless/quantized verification)."""
 
     passed: bool
+    mode: Literal["free_running", "teacher_forced"] = "free_running"
     num_prompts: int = 0
     num_tokens_compared: int = 0
     exact_top1_match_rate: float = 1.0
     mean_js_divergence: float = 0.0
     max_token_kl: float = 0.0
     mean_abs_logprob_diff: float = 0.0
+    prefix_aligned_tokens: int = 0
+    prefix_mean_js_divergence: float = 0.0
+    prefix_max_token_kl: float = 0.0
+    cascading_drift_detected: bool = False
     reason: str = ""
 
 
@@ -176,6 +191,7 @@ class ReceiptV1(BaseModel):
     gates: GateSuiteResult
     scenarios: list[ScenarioMetrics] = Field(default_factory=list)
     cold_jit_findings: list[ColdJitFinding] = Field(default_factory=list)
+    telemetry_anomalies: list[TelemetryAnomaly] = Field(default_factory=list)
     logprob_drift: LogprobDriftResult | None = None
     notes: str = ""
 
@@ -201,6 +217,21 @@ class RegressionPolicy(BaseModel):
         ge=0.0,
         description="Maximum allowed per-scenario TPOT increase (%) before REJECTED.",
     )
+    max_itl_p99_regression_pct: float = Field(
+        default=25.0,
+        ge=0.0,
+        description="Maximum allowed per-scenario ITL p99 increase (%) when >= min_itl_p99_gate_ms.",
+    )
+    min_itl_p99_gate_ms: float = Field(
+        default=50.0,
+        ge=0.0,
+        description="Ignore relative ITL p99 regression below this absolute ms noise floor.",
+    )
+    max_itl_p99_absolute_ms: float | None = Field(
+        default=None,
+        gt=0.0,
+        description="Optional hard cap on per-scenario ITL p99 (ms) to catch decode stalls.",
+    )
     min_weighted_tps_gain_pct: float = Field(
         default=1.0,
         ge=0.0,
@@ -208,6 +239,7 @@ class RegressionPolicy(BaseModel):
     )
     min_completion_rate: float = Field(default=0.99, gt=0.0, le=1.0)
     require_gates_pass: bool = True
+    reject_telemetry_anomalies: bool = True
 
 
 class ScenarioDelta(BaseModel):
@@ -217,19 +249,25 @@ class ScenarioDelta(BaseModel):
     title: str
     candidate_ttft_ms: float
     candidate_tpot_ms: float
+    candidate_itl_p99_ms: float = 0.0
     candidate_tps: float
     incumbent_ttft_ms: float | None = None
     incumbent_tpot_ms: float | None = None
+    incumbent_itl_p99_ms: float | None = None
     incumbent_tps: float | None = None
     vs_incumbent_ttft_pct: float | None = None
     vs_incumbent_tpot_pct: float | None = None
+    vs_incumbent_itl_p99_pct: float | None = None
     vs_incumbent_tps_pct: float | None = None
     competitor_ttft_ms: float | None = None
     competitor_tpot_ms: float | None = None
+    competitor_itl_p99_ms: float | None = None
     competitor_tps: float | None = None
     vs_competitor_ttft_pct: float | None = None
     vs_competitor_tpot_pct: float | None = None
+    vs_competitor_itl_p99_pct: float | None = None
     vs_competitor_tps_pct: float | None = None
+    telemetry_anomalous: bool = False
     regressed: bool = False
     regression_reasons: list[str] = Field(default_factory=list)
 
@@ -243,6 +281,7 @@ class ComparisonVerdict(BaseModel):
     gates_passed: bool
     reasons: list[str] = Field(default_factory=list)
     cold_jit_warnings: list[ColdJitFinding] = Field(default_factory=list)
+    telemetry_anomalies: list[TelemetryAnomaly] = Field(default_factory=list)
     deltas: list[ScenarioDelta] = Field(default_factory=list)
 
 

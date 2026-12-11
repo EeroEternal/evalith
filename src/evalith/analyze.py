@@ -8,8 +8,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from evalith.compare import detect_telemetry_anomalies
 from evalith.privacy import sanitize_text
-from evalith.schema import ReceiptV1
+from evalith.schema import ReceiptV1, TelemetryAnomaly
 
 
 class LongitudinalRegression(BaseModel):
@@ -59,13 +60,30 @@ class RegimeEntry(BaseModel):
     target_version: str
     target_tps: float
     target_ttft_ms: float
+    target_itl_p99_ms: float = 0.0
     competitor_version: str
     competitor_tps: float
     competitor_ttft_ms: float
+    competitor_itl_p99_ms: float = 0.0
     tps_gap_pct: float
-    ttft_gap_pct: float
+    ttft_gap_pct: float | None = None
+    telemetry_anomalous: bool = False
     status: Literal["DOMINANT", "WINNING", "CONTESTED", "LAGGING"]
     roi_priority_score: float
+
+
+class DecodeStallAlert(BaseModel):
+    """High-tail ITL p99 decode stall surfaced from streaming latency distributions."""
+
+    engine: str
+    version: str
+    hardware: str
+    tp_size: int
+    scenario_id: str
+    tpot_mean_ms: float
+    itl_p99_ms: float
+    stall_ratio: float
+    severity: Literal["WARNING", "CRITICAL"]
 
 
 class FailureCluster(BaseModel):
@@ -87,6 +105,8 @@ class AnalysisReportV1(BaseModel):
     scaling_anomalies: list[ScalingAnomaly] = Field(default_factory=list)
     regime_map: list[RegimeEntry] = Field(default_factory=list)
     top_roi_targets: list[RegimeEntry] = Field(default_factory=list)
+    decode_stall_alerts: list[DecodeStallAlert] = Field(default_factory=list)
+    telemetry_anomalies: list[TelemetryAnomaly] = Field(default_factory=list)
     failure_clusters: list[FailureCluster] = Field(default_factory=list)
 
 
@@ -136,6 +156,8 @@ def analyze_ledger(
         ordered, target_engine=target_engine, competitor_engine=competitor_engine
     )
     top_roi = sorted(regime_map, key=lambda e: e.roi_priority_score, reverse=True)[:5]
+    stall_alerts = _detect_decode_stalls(ordered)
+    telem_anoms = _collect_telemetry_anomalies(ordered)
     clusters = _cluster_failures(ordered)
 
     return AnalysisReportV1(
@@ -145,6 +167,8 @@ def analyze_ledger(
         scaling_anomalies=anomalies,
         regime_map=regime_map,
         top_roi_targets=top_roi,
+        decode_stall_alerts=stall_alerts,
+        telemetry_anomalies=telem_anoms,
         failure_clusters=clusters,
     )
 
@@ -290,12 +314,19 @@ def _build_regime_map(
         if c_rec is None:
             continue
         c_map = c_rec.scenario_map()
+        t_bad_sids = {a.scenario_id for a in detect_telemetry_anomalies(t_rec.scenarios, source="candidate")}
+        c_bad_sids = {a.scenario_id for a in detect_telemetry_anomalies(c_rec.scenarios, source="competitor")}
         for t_sc in t_rec.scenarios:
             c_sc = c_map.get(t_sc.scenario_id)
             if c_sc is None or c_sc.output_tps <= 0.0 or c_sc.ttft_mean_ms <= 0.0:
                 continue
+            anom = (t_sc.scenario_id in t_bad_sids) or (t_sc.scenario_id in c_bad_sids)
             tps_gap = round(((t_sc.output_tps - c_sc.output_tps) / c_sc.output_tps) * 100.0, 2)
-            ttft_gap = round(((t_sc.ttft_mean_ms - c_sc.ttft_mean_ms) / c_sc.ttft_mean_ms) * 100.0, 2)
+            ttft_gap: float | None = (
+                None
+                if anom
+                else round(((t_sc.ttft_mean_ms - c_sc.ttft_mean_ms) / c_sc.ttft_mean_ms) * 100.0, 2)
+            )
             if tps_gap >= 15.0:
                 status: Literal["DOMINANT", "WINNING", "CONTESTED", "LAGGING"] = "DOMINANT"
             elif tps_gap >= 3.0:
@@ -304,8 +335,9 @@ def _build_regime_map(
                 status = "CONTESTED"
             else:
                 status = "LAGGING"
-            # Higher ROI score = bigger deficit (or smaller lead) on TPS & TTFT.
-            roi_score = round(max(0.0, 20.0 - tps_gap) + max(0.0, ttft_gap * 0.5), 2)
+            # Higher ROI score = bigger deficit (or smaller lead) on TPS & valid TTFT.
+            ttft_term = max(0.0, (ttft_gap or 0.0) * 0.5)
+            roi_score = round(max(0.0, 20.0 - tps_gap) + ttft_term, 2)
             entries.append(
                 RegimeEntry(
                     hardware=hw,
@@ -315,16 +347,67 @@ def _build_regime_map(
                     target_version=t_rec.fingerprint.version,
                     target_tps=t_sc.output_tps,
                     target_ttft_ms=t_sc.ttft_mean_ms,
+                    target_itl_p99_ms=t_sc.itl_p99_ms,
                     competitor_version=c_rec.fingerprint.version,
                     competitor_tps=c_sc.output_tps,
                     competitor_ttft_ms=c_sc.ttft_mean_ms,
+                    competitor_itl_p99_ms=c_sc.itl_p99_ms,
                     tps_gap_pct=tps_gap,
                     ttft_gap_pct=ttft_gap,
+                    telemetry_anomalous=anom,
                     status=status,
                     roi_priority_score=roi_score,
                 )
             )
     return entries
+
+
+def _detect_decode_stalls(
+    ordered: list[ReceiptV1],
+    *,
+    warning_itl_ms: float = 250.0,
+    critical_itl_ms: float = 750.0,
+) -> list[DecodeStallAlert]:
+    latest: dict[tuple[str, str, int], ReceiptV1] = {}
+    for rec in ordered:
+        if not rec.scenarios:
+            continue
+        fp = rec.fingerprint
+        latest[(fp.engine, fp.hardware, fp.tp_size)] = rec
+
+    alerts: list[DecodeStallAlert] = []
+    for rec in latest.values():
+        bad_sids = {a.scenario_id for a in detect_telemetry_anomalies(rec.scenarios)}
+        fp = rec.fingerprint
+        for sc in rec.scenarios:
+            if sc.scenario_id in bad_sids or sc.itl_p99_ms < warning_itl_ms:
+                continue
+            ratio = round(sc.itl_p99_ms / max(sc.tpot_mean_ms, 0.1), 1)
+            sev: Literal["WARNING", "CRITICAL"] = (
+                "CRITICAL" if sc.itl_p99_ms >= critical_itl_ms else "WARNING"
+            )
+            alerts.append(
+                DecodeStallAlert(
+                    engine=fp.engine,
+                    version=fp.version,
+                    hardware=fp.hardware,
+                    tp_size=fp.tp_size,
+                    scenario_id=sc.scenario_id,
+                    tpot_mean_ms=sc.tpot_mean_ms,
+                    itl_p99_ms=sc.itl_p99_ms,
+                    stall_ratio=ratio,
+                    severity=sev,
+                )
+            )
+    alerts.sort(key=lambda a: a.itl_p99_ms, reverse=True)
+    return alerts
+
+
+def _collect_telemetry_anomalies(ordered: list[ReceiptV1]) -> list[TelemetryAnomaly]:
+    found: list[TelemetryAnomaly] = []
+    for rec in ordered:
+        found.extend(detect_telemetry_anomalies(rec.scenarios, source="candidate"))
+    return found
 
 
 def _cluster_failures(ordered: list[ReceiptV1]) -> list[FailureCluster]:
@@ -345,11 +428,17 @@ def _cluster_failures(ordered: list[ReceiptV1]) -> list[FailureCluster]:
             sig = f"cold_jit:{jit.scenario_id}"
             counts[sig] += 1
             versions_by_sig[sig].add(ver)
+        for anom in detect_telemetry_anomalies(rec.scenarios):
+            sig = f"telemetry:{anom.code}"
+            counts[sig] += 1
+            versions_by_sig[sig].add(ver)
 
     recommendations = {
         "gate:needle_4k_repeated_cold": "Audit numerical stability on correlated keys (forbid Neumann powers / check FP32 accumulation).",
         "gate:misaligned_concurrent_apc": "Verify arbitrary non-64-aligned APC checkpoint save/restore kernels and avoid scalar fallbacks.",
         "probe:logprob_drift": "Check quantization scale calibration or fused kernel rounding drift vs BF16 reference.",
+        "telemetry:TPOT_NEAR_ZERO": "Verify SSE streaming parser covers engine delta keys (e.g., reasoning/reasoning_content) and disable response buffering.",
+        "telemetry:TTFT_DOMINATES_WALL": "Verify streaming first-token timestamps are not delayed until completion.",
     }
     clusters: list[FailureCluster] = []
     for sig, cnt in counts.most_common():
@@ -380,6 +469,8 @@ def render_analysis_markdown(report: AnalysisReportV1) -> str:
         f"- **Receipts Analyzed**: `{report.total_receipts}` | **Engines**: `{', '.join(report.engines_seen) or 'none'}`",
         f"- **Longitudinal Regressions**: `{len(report.longitudinal_regressions)}` | "
         f"**TP Scaling Anomalies**: `{len(report.scaling_anomalies)}` | "
+        f"**Decode Stall Alerts**: `{len(report.decode_stall_alerts)}` | "
+        f"**Telemetry Anomalies**: `{len(report.telemetry_anomalies)}` | "
         f"**Failure Clusters**: `{len(report.failure_clusters)}`",
     ]
 
@@ -423,17 +514,35 @@ def render_analysis_markdown(report: AnalysisReportV1) -> str:
             ]
         )
         for t in report.top_roi_targets:
+            ttft_cell = (
+                "`N/A (anomalous)`" if t.ttft_gap_pct is None else f"`{t.ttft_gap_pct:+.1f}%`"
+            )
             lines.append(
                 f"| `{t.hardware}` / `TP={t.tp_size}` | {t.title} | **{t.status}** | "
                 f"`{t.target_tps:.1f}` vs `{t.competitor_tps:.1f}` (`{t.tps_gap_pct:+.1f}%`) | "
-                f"`{t.ttft_gap_pct:+.1f}%` | `{t.roi_priority_score:.1f}` |"
+                f"{ttft_cell} | `{t.roi_priority_score:.1f}` |"
+            )
+
+    if report.decode_stall_alerts:
+        lines.extend(
+            [
+                "",
+                "#### 4. High-Tail Decode Stall Alerts (`ITL p99`)",
+                "| Severity | Engine / Version / HW / TP | Scenario | TPOT Mean | ITL p99 | Stall Ratio |",
+                "|---|---|---|---|---|---|",
+            ]
+        )
+        for s in report.decode_stall_alerts:
+            lines.append(
+                f"| **{s.severity}** | `{s.engine} {s.version}` / `{s.hardware}` / `TP={s.tp_size}` | "
+                f"`{s.scenario_id}` | `{s.tpot_mean_ms:.2f} ms` | **`{s.itl_p99_ms:.1f} ms`** | `{s.stall_ratio:.1f}x` |"
             )
 
     if report.failure_clusters:
         lines.extend(
             [
                 "",
-                "#### 4. Failure Pattern Clusters & Ratchets",
+                "#### 5. Failure Pattern Clusters & Ratchets",
                 "| Signature | Count | Versions | Recommended Ratchet |",
                 "|---|---|---|---|",
             ]

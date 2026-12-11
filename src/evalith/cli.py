@@ -13,6 +13,7 @@ from evalith import __version__
 from evalith.analyze import analyze_ledger, load_ledger, render_analysis_markdown
 from evalith.client import OpenAIEndpointClient
 from evalith.compare import (
+    detect_telemetry_anomalies,
     evaluate_verdict,
     load_receipt,
     render_markdown_report,
@@ -24,6 +25,7 @@ from evalith.gates import run_gate_suite
 from evalith.gdrive_sync import GDriveArchiveSync
 from evalith.logprob_probe import (
     capture_logprob_fingerprint,
+    capture_teacher_forced_logprob_fingerprint,
     compare_logprob_fingerprints,
     load_logprob_fingerprint,
     save_logprob_fingerprint,
@@ -68,6 +70,11 @@ def gate_cmd(
     suite: str = typer.Option("qwen4_plan1_plan2", "--suite", help="Suite ID or YAML/JSON path."),
     api_key: str | None = typer.Option(None, "--api-key", envvar="EVALITH_API_KEY"),
     fail_fast: bool = typer.Option(False, "--fail-fast", help="Stop on first failed gate."),
+    allow_inferred_apc: bool = typer.Option(
+        False,
+        "--allow-inferred-apc",
+        help="Accept warm/cold speedup <= 0.55x when an engine omits OpenAI cached_tokens telemetry.",
+    ),
 ) -> None:
     """Run fail-stop correctness, repeated-key needle, long-context, and APC gates only."""
     spec = load_suite(suite)
@@ -76,7 +83,12 @@ def gate_cmd(
         console.print(f"[red]Endpoint unhealthy or unreachable: {endpoint}[/red]")
         raise typer.Exit(code=2)
 
-    res = run_gate_suite(client, spec.gates or None, fail_fast=fail_fast)
+    res = run_gate_suite(
+        client,
+        spec.gates or None,
+        fail_fast=fail_fast,
+        allow_inferred_apc=allow_inferred_apc,
+    )
     _print_gate_table(res)
     if not res.passed:
         raise typer.Exit(code=1)
@@ -100,6 +112,9 @@ def run_cmd(
     markdown_out: Path | None = typer.Option(None, "--markdown-out", help="Optional PR Markdown output."),
     max_tps_regression: float = typer.Option(3.0, "--max-tps-regression"),
     min_tps_gain: float = typer.Option(1.0, "--min-tps-gain"),
+    max_itl_p99_regression: float = typer.Option(25.0, "--max-itl-p99-regression"),
+    max_itl_p99_ms: float | None = typer.Option(None, "--max-itl-p99-ms"),
+    allow_inferred_apc: bool = typer.Option(False, "--allow-inferred-apc"),
 ) -> None:
     """Run fail-stop gates + declarative serving matrix and emit sanitized Receipt v1 + verdict."""
     spec = load_suite(suite)
@@ -112,7 +127,12 @@ def run_cmd(
     if skip_gates:
         gate_res = GateSuiteResult(passed=False, failed_case_ids=["gates_skipped"])
     else:
-        gate_res = run_gate_suite(client, spec.gates or None, fail_fast=False)
+        gate_res = run_gate_suite(
+            client,
+            spec.gates or None,
+            fail_fast=False,
+            allow_inferred_apc=allow_inferred_apc,
+        )
         _print_gate_table(gate_res)
         if not gate_res.passed:
             console.print("[red]Fail-stop: accuracy/APC gate failed; aborting benchmark run.[/red]")
@@ -143,6 +163,7 @@ def run_cmd(
     scenarios, jit_findings = run_suite_scenarios(
         client, spec, run_nonce=run_id, progress_cb=_on_scenario
     )
+    telem_anomalies = detect_telemetry_anomalies(scenarios, source="candidate")
     receipt = ReceiptV1(
         evalith_version=__version__,
         run_id=run_id,
@@ -157,6 +178,7 @@ def run_cmd(
         gates=gate_res,
         scenarios=scenarios,
         cold_jit_findings=jit_findings,
+        telemetry_anomalies=telem_anomalies,
     )
     if save_receipt_path is not None:
         receipt = save_receipt(receipt, save_receipt_path, ledger_path=ledger_path)
@@ -165,6 +187,8 @@ def run_cmd(
     comp_rec = load_receipt(competitor) if competitor is not None else None
     policy = RegressionPolicy(
         max_tps_regression_pct=max_tps_regression,
+        max_itl_p99_regression_pct=max_itl_p99_regression,
+        max_itl_p99_absolute_ms=max_itl_p99_ms,
         min_weighted_tps_gain_pct=min_tps_gain,
         require_gates_pass=not skip_gates,
     )
@@ -192,6 +216,9 @@ def compare_cmd(
     competitor: Path | None = typer.Option(None, "--competitor", help="Competitor ReceiptV1 JSON."),
     max_tps_regression: float = typer.Option(3.0, "--max-tps-regression"),
     min_tps_gain: float = typer.Option(1.0, "--min-tps-gain"),
+    max_itl_p99_regression: float = typer.Option(25.0, "--max-itl-p99-regression"),
+    max_itl_p99_ms: float | None = typer.Option(None, "--max-itl-p99-ms"),
+    allow_telemetry_anomalies: bool = typer.Option(False, "--allow-telemetry-anomalies"),
     markdown_out: Path | None = typer.Option(None, "--markdown-out"),
 ) -> None:
     """Compare saved ReceiptV1 JSON artifacts and emit admission verdict + PR Markdown."""
@@ -200,7 +227,10 @@ def compare_cmd(
     comp_rec = load_receipt(competitor) if competitor is not None else None
     policy = RegressionPolicy(
         max_tps_regression_pct=max_tps_regression,
+        max_itl_p99_regression_pct=max_itl_p99_regression,
+        max_itl_p99_absolute_ms=max_itl_p99_ms,
         min_weighted_tps_gain_pct=min_tps_gain,
+        reject_telemetry_anomalies=not allow_telemetry_anomalies,
     )
     verdict = evaluate_verdict(
         cand_rec, incumbent=inc_rec, competitor=comp_rec, policy=policy
@@ -271,33 +301,63 @@ def sandbox_run_cmd(
             markdown_out=markdown_out,
             max_tps_regression=3.0,
             min_tps_gain=1.0,
+            max_itl_p99_regression=25.0,
+            max_itl_p99_ms=None,
+            allow_inferred_apc=False,
         )
 
 
 @app.command("logprob-probe")
 def logprob_probe_cmd(
-    endpoint: str = typer.Option(..., "--endpoint", help="OpenAI-compatible base URL."),
-    model: str = typer.Option(..., "--model", help="Served model name."),
+    endpoint: str | None = typer.Option(None, "--endpoint", help="OpenAI-compatible base URL."),
+    model: str | None = typer.Option(None, "--model", help="Served model name."),
     engine: str = typer.Option("zstep", "--engine"),
     version: str = typer.Option("dev", "--version"),
     api_key: str | None = typer.Option(None, "--api-key", envvar="EVALITH_API_KEY"),
+    candidate: Path | None = typer.Option(
+        None, "--candidate", help="Offline LogprobFingerprintV1 JSON to compare against --reference."
+    ),
     save_path: Path | None = typer.Option(None, "--save", help="Save captured LogprobFingerprintV1 JSON."),
     reference: Path | None = typer.Option(None, "--reference", help="Reference LogprobFingerprintV1 JSON."),
+    teacher_forced: bool = typer.Option(
+        False,
+        "--teacher-forced",
+        help="Replay reference token prefixes step-by-step (eliminates cascading autoregressive drift).",
+    ),
+    max_steps: int = typer.Option(32, "--max-steps", min=1, max=256),
     max_mean_js: float = typer.Option(0.02, "--max-mean-js"),
     max_token_kl: float = typer.Option(0.25, "--max-token-kl"),
     min_top1_match: float = typer.Option(0.90, "--min-top1-match"),
 ) -> None:
-    """Capture a greedy top-K logprob fingerprint or audit drift against a reference."""
-    client = OpenAIEndpointClient(endpoint, model, api_key=api_key)
-    if not client.check_health():
-        console.print(f"[red]Endpoint unhealthy or unreachable: {endpoint}[/red]")
-        raise typer.Exit(code=2)
-    fp = capture_logprob_fingerprint(client, engine=engine, version=version)
-    if save_path is not None:
-        save_logprob_fingerprint(fp, save_path)
-        console.print(f"[green]Saved logprob fingerprint to {save_path}[/green]")
-    if reference is not None:
-        ref_fp = load_logprob_fingerprint(reference)
+    """Capture a greedy or teacher-forced top-K logprob fingerprint, or audit drift offline."""
+    ref_fp = load_logprob_fingerprint(reference) if reference is not None else None
+
+    if candidate is not None:
+        fp = load_logprob_fingerprint(candidate)
+    else:
+        if not endpoint or not model:
+            console.print("[red]Provide either --candidate (offline) or --endpoint and --model (live).[/red]")
+            raise typer.Exit(code=2)
+        client = OpenAIEndpointClient(endpoint, model, api_key=api_key)
+        if not client.check_health():
+            console.print(f"[red]Endpoint unhealthy or unreachable: {endpoint}[/red]")
+            raise typer.Exit(code=2)
+        if teacher_forced:
+            if ref_fp is None:
+                console.print("[red]--teacher-forced requires --reference.[/red]")
+                raise typer.Exit(code=2)
+            fp = capture_teacher_forced_logprob_fingerprint(
+                client, ref_fp, engine=engine, version=version, max_steps=max_steps
+            )
+        else:
+            fp = capture_logprob_fingerprint(
+                client, engine=engine, version=version, max_tokens=max_steps
+            )
+        if save_path is not None:
+            save_logprob_fingerprint(fp, save_path)
+            console.print(f"[green]Saved logprob fingerprint to {save_path}[/green]")
+
+    if ref_fp is not None:
         drift = compare_logprob_fingerprints(
             fp,
             ref_fp,

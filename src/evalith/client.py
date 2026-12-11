@@ -79,9 +79,32 @@ class OpenAIEndpointClient:
         logprobs: bool = False,
         top_logprobs: int = 5,
     ) -> ChatCompletionResult:
+        return self.chat_completion_messages(
+            [{"role": "user", "content": prompt}],
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stream=stream,
+            ignore_eos=ignore_eos,
+            logprobs=logprobs,
+            top_logprobs=top_logprobs,
+        )
+
+    def chat_completion_messages(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int,
+        temperature: float = 0.0,
+        stream: bool = True,
+        ignore_eos: bool = False,
+        logprobs: bool = False,
+        top_logprobs: int = 5,
+        continue_final_message: bool = False,
+        add_generation_prompt: bool | None = None,
+    ) -> ChatCompletionResult:
         payload: dict[str, object] = {
             "model": self.model,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
             "stream": stream,
@@ -91,6 +114,13 @@ class OpenAIEndpointClient:
         if logprobs:
             payload["logprobs"] = True
             payload["top_logprobs"] = top_logprobs
+        if continue_final_message:
+            payload["continue_final_message"] = True
+            payload["add_generation_prompt"] = (
+                False if add_generation_prompt is None else add_generation_prompt
+            )
+        elif add_generation_prompt is not None:
+            payload["add_generation_prompt"] = add_generation_prompt
         if stream:
             payload["stream_options"] = {"include_usage": True}
 

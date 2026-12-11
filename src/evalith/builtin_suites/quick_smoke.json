@@ -15,7 +15,7 @@
       "kind": "needle_repeated_cold",
       "target_tokens": 4500,
       "expected_substring": "739184",
-      "max_tokens": 256
+      "max_tokens": 512
     },
     {
       "case_id": "needle_4k_repeated_warm_apc",
@@ -23,7 +23,7 @@
       "target_tokens": 4500,
       "expected_substring": "739184",
       "min_cached_tokens": 2048,
-      "max_tokens": 256
+      "max_tokens": 512
     },
     {
       "case_id": "misaligned_concurrent_apc",
@@ -31,7 +31,7 @@
       "target_tokens": 6000,
       "expected_substring": "519283",
       "min_cached_tokens": 2048,
-      "max_tokens": 256
+      "max_tokens": 512
     }
   ],
   "scenarios": [

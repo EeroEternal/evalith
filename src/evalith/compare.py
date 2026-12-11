@@ -1,8 +1,9 @@
-"""Admission verdict engine, append-only receipt ledger, and sanitized PR Markdown renderer."""
+"""Admission verdict engine, telemetry sanity checks, receipt ledger, and PR Markdown renderer."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from evalith.privacy import sanitize_receipt, sanitize_text
 from evalith.schema import (
@@ -10,6 +11,8 @@ from evalith.schema import (
     ReceiptV1,
     RegressionPolicy,
     ScenarioDelta,
+    ScenarioMetrics,
+    TelemetryAnomaly,
     VerdictStatus,
 )
 
@@ -18,6 +21,71 @@ def _pct_change(new: float, old: float | None) -> float | None:
     if old is None or old <= 0.0:
         return None
     return round(((new - old) / old) * 100.0, 2)
+
+
+def detect_telemetry_anomalies(
+    scenarios: list[ScenarioMetrics],
+    *,
+    source: Literal["candidate", "incumbent", "competitor"] = "candidate",
+    min_wall_s: float = 0.25,
+    min_avg_output_tokens: float = 16.0,
+    min_valid_tpot_ms: float = 0.2,
+    max_single_req_ttft_ratio: float = 0.92,
+) -> list[TelemetryAnomaly]:
+    """Detect broken streaming timing (e.g., missed reasoning delta keys or buffered SSE)."""
+    anomalies: list[TelemetryAnomaly] = []
+    for sc in scenarios:
+        if sc.completed_requests <= 0:
+            continue
+        if sc.total_output_tokens <= 0:
+            anomalies.append(
+                TelemetryAnomaly(
+                    scenario_id=sc.scenario_id,
+                    code="ZERO_OUTPUT_TOKENS",
+                    source=source,
+                    message=(
+                        f"{sc.scenario_id} ({source}): completed {sc.completed_requests} req(s) "
+                        "but recorded 0 output tokens."
+                    ),
+                )
+            )
+            continue
+
+        avg_out = sc.total_output_tokens / sc.completed_requests
+        if avg_out < min_avg_output_tokens or sc.wall_s < min_wall_s:
+            continue
+
+        if sc.tpot_mean_ms < min_valid_tpot_ms:
+            anomalies.append(
+                TelemetryAnomaly(
+                    scenario_id=sc.scenario_id,
+                    code="TPOT_NEAR_ZERO",
+                    source=source,
+                    message=(
+                        f"{sc.scenario_id} ({source}): tpot_mean_ms={sc.tpot_mean_ms:.2f}ms with "
+                        f"avg_out={avg_out:.0f} tokens over wall={sc.wall_s:.2f}s — likely "
+                        "unparsed reasoning delta or buffered non-streaming SSE chunks."
+                    ),
+                )
+            )
+            continue
+
+        if sc.num_requests == 1:
+            ttft_ratio = sc.ttft_mean_ms / (sc.wall_s * 1000.0)
+            if ttft_ratio > max_single_req_ttft_ratio:
+                anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id=sc.scenario_id,
+                        code="TTFT_DOMINATES_WALL",
+                        source=source,
+                        message=(
+                            f"{sc.scenario_id} ({source}): single-request TTFT "
+                            f"({sc.ttft_mean_ms:.1f}ms) is {ttft_ratio * 100:.1f}% of wall time "
+                            f"({sc.wall_s * 1000:.1f}ms) with avg_out={avg_out:.0f} tokens."
+                        ),
+                    )
+                )
+    return anomalies
 
 
 def evaluate_verdict(
@@ -34,6 +102,33 @@ def evaluate_verdict(
     inc_map = incumbent.scenario_map() if incumbent is not None else {}
     comp_map = competitor.scenario_map() if competitor is not None else {}
 
+    cand_anomalies = detect_telemetry_anomalies(candidate.scenarios, source="candidate")
+    inc_anomalies = (
+        detect_telemetry_anomalies(incumbent.scenarios, source="incumbent")
+        if incumbent is not None
+        else []
+    )
+    comp_anomalies = (
+        detect_telemetry_anomalies(competitor.scenarios, source="competitor")
+        if competitor is not None
+        else []
+    )
+
+    # Merge any pre-recorded anomalies on candidate receipt without duplicates.
+    seen_anom: set[tuple[str, str, str]] = {
+        (a.source, a.scenario_id, a.code) for a in cand_anomalies
+    }
+    for existing in candidate.telemetry_anomalies:
+        key = (existing.source, existing.scenario_id, existing.code)
+        if key not in seen_anom:
+            cand_anomalies.append(existing)
+            seen_anom.add(key)
+
+    all_anomalies = [*cand_anomalies, *inc_anomalies, *comp_anomalies]
+    cand_bad_sids = {a.scenario_id for a in cand_anomalies}
+    inc_bad_sids = {a.scenario_id for a in inc_anomalies}
+    comp_bad_sids = {a.scenario_id for a in comp_anomalies}
+
     reasons: list[str] = []
     deltas: list[ScenarioDelta] = []
     any_regression = False
@@ -43,19 +138,53 @@ def evaluate_verdict(
             f"Correctness/APC gate failed: {', '.join(candidate.gates.failed_case_ids)}"
         )
 
+    if pol.reject_telemetry_anomalies and cand_anomalies:
+        any_regression = True
+        codes = ", ".join(f"{a.scenario_id}:{a.code}" for a in cand_anomalies)
+        reasons.append(f"Candidate telemetry anomaly detected ({codes})")
+
     weighted_gain_num = 0.0
     weighted_gain_den = 0.0
 
     for sc in candidate.scenarios:
         inc = inc_map.get(sc.scenario_id)
         comp = comp_map.get(sc.scenario_id)
+        cand_bad = sc.scenario_id in cand_bad_sids
+        inc_bad = sc.scenario_id in inc_bad_sids
+        comp_bad = sc.scenario_id in comp_bad_sids
 
-        inc_ttft_pct = _pct_change(sc.ttft_mean_ms, inc.ttft_mean_ms if inc else None)
-        inc_tpot_pct = _pct_change(sc.tpot_mean_ms, inc.tpot_mean_ms if inc else None)
+        inc_ttft_pct = (
+            None
+            if (cand_bad or inc_bad)
+            else _pct_change(sc.ttft_mean_ms, inc.ttft_mean_ms if inc else None)
+        )
+        inc_tpot_pct = (
+            None
+            if (cand_bad or inc_bad)
+            else _pct_change(sc.tpot_mean_ms, inc.tpot_mean_ms if inc else None)
+        )
+        inc_itl_pct = (
+            None
+            if (cand_bad or inc_bad)
+            else _pct_change(sc.itl_p99_ms, inc.itl_p99_ms if inc else None)
+        )
         inc_tps_pct = _pct_change(sc.output_tps, inc.output_tps if inc else None)
 
-        comp_ttft_pct = _pct_change(sc.ttft_mean_ms, comp.ttft_mean_ms if comp else None)
-        comp_tpot_pct = _pct_change(sc.tpot_mean_ms, comp.tpot_mean_ms if comp else None)
+        comp_ttft_pct = (
+            None
+            if (cand_bad or comp_bad)
+            else _pct_change(sc.ttft_mean_ms, comp.ttft_mean_ms if comp else None)
+        )
+        comp_tpot_pct = (
+            None
+            if (cand_bad or comp_bad)
+            else _pct_change(sc.tpot_mean_ms, comp.tpot_mean_ms if comp else None)
+        )
+        comp_itl_pct = (
+            None
+            if (cand_bad or comp_bad)
+            else _pct_change(sc.itl_p99_ms, comp.itl_p99_ms if comp else None)
+        )
         comp_tps_pct = _pct_change(sc.output_tps, comp.output_tps if comp else None)
 
         reg_reasons: list[str] = []
@@ -75,6 +204,26 @@ def evaluate_verdict(
             reg_reasons.append(
                 f"TPOT regressed {inc_tpot_pct:+.2f}% (limit +{pol.max_tpot_regression_pct:.1f}%)"
             )
+        if (
+            inc is not None
+            and inc_itl_pct is not None
+            and sc.itl_p99_ms >= pol.min_itl_p99_gate_ms
+            and inc.itl_p99_ms >= pol.min_itl_p99_gate_ms
+            and inc_itl_pct > pol.max_itl_p99_regression_pct
+        ):
+            reg_reasons.append(
+                f"ITL p99 regressed {inc_itl_pct:+.2f}% "
+                f"({inc.itl_p99_ms:.1f}ms -> {sc.itl_p99_ms:.1f}ms, "
+                f"limit +{pol.max_itl_p99_regression_pct:.1f}%)"
+            )
+        if (
+            pol.max_itl_p99_absolute_ms is not None
+            and not cand_bad
+            and sc.itl_p99_ms > pol.max_itl_p99_absolute_ms
+        ):
+            reg_reasons.append(
+                f"ITL p99={sc.itl_p99_ms:.1f}ms exceeds cap {pol.max_itl_p99_absolute_ms:.1f}ms"
+            )
 
         if reg_reasons:
             any_regression = True
@@ -91,19 +240,25 @@ def evaluate_verdict(
                 title=sc.title,
                 candidate_ttft_ms=sc.ttft_mean_ms,
                 candidate_tpot_ms=sc.tpot_mean_ms,
+                candidate_itl_p99_ms=sc.itl_p99_ms,
                 candidate_tps=sc.output_tps,
                 incumbent_ttft_ms=inc.ttft_mean_ms if inc else None,
                 incumbent_tpot_ms=inc.tpot_mean_ms if inc else None,
+                incumbent_itl_p99_ms=inc.itl_p99_ms if inc else None,
                 incumbent_tps=inc.output_tps if inc else None,
                 vs_incumbent_ttft_pct=inc_ttft_pct,
                 vs_incumbent_tpot_pct=inc_tpot_pct,
+                vs_incumbent_itl_p99_pct=inc_itl_pct,
                 vs_incumbent_tps_pct=inc_tps_pct,
                 competitor_ttft_ms=comp.ttft_mean_ms if comp else None,
                 competitor_tpot_ms=comp.tpot_mean_ms if comp else None,
+                competitor_itl_p99_ms=comp.itl_p99_ms if comp else None,
                 competitor_tps=comp.output_tps if comp else None,
                 vs_competitor_ttft_pct=comp_ttft_pct,
                 vs_competitor_tpot_pct=comp_tpot_pct,
+                vs_competitor_itl_p99_pct=comp_itl_pct,
                 vs_competitor_tps_pct=comp_tps_pct,
+                telemetry_anomalous=(cand_bad or inc_bad or comp_bad),
                 regressed=bool(reg_reasons),
                 regression_reasons=reg_reasons,
             )
@@ -140,6 +295,7 @@ def evaluate_verdict(
         gates_passed=candidate.gates.passed,
         reasons=reasons,
         cold_jit_warnings=list(candidate.cold_jit_findings),
+        telemetry_anomalies=all_anomalies,
         deltas=deltas,
     )
 
@@ -187,6 +343,12 @@ def render_markdown_report(
     for r in verdict.reasons:
         lines.append(f"- **Note**: {r}")
 
+    if verdict.telemetry_anomalies:
+        lines.append("")
+        lines.append("#### Telemetry Anomalies")
+        for a in verdict.telemetry_anomalies:
+            lines.append(f"- `{a.code}` (`{a.source}` / `{a.scenario_id}`): {a.message}")
+
     if verdict.cold_jit_warnings:
         lines.append("")
         lines.append("#### Cold-JIT Warnings")
@@ -195,7 +357,7 @@ def render_markdown_report(
 
     if verdict.deltas:
         lines.append("")
-        headers = ["Scenario", "Candidate (TTFT / TPOT / TPS)"]
+        headers = ["Scenario", "Candidate (TTFT / TPOT / ITL p99 / TPS)"]
         if incumbent is not None:
             inc_label = f"{incumbent.fingerprint.engine} {incumbent.fingerprint.version}"
             headers.extend([f"Incumbent `{inc_label}`", "vs Incumbent (TPS)"])
@@ -206,14 +368,18 @@ def render_markdown_report(
         lines.append("|" + "|".join("---" for _ in headers) + "|")
 
         for d in verdict.deltas:
+            title_cell = f"{d.title} ⚠️" if d.telemetry_anomalous else d.title
             row = [
-                d.title,
-                f"`{d.candidate_ttft_ms:.1f} / {d.candidate_tpot_ms:.2f} / {d.candidate_tps:.1f}`",
+                title_cell,
+                f"`{d.candidate_ttft_ms:.1f} / {d.candidate_tpot_ms:.2f} / "
+                f"{d.candidate_itl_p99_ms:.1f} / {d.candidate_tps:.1f}`",
             ]
             if incumbent is not None:
                 if d.incumbent_tps is not None:
+                    inc_itl = d.incumbent_itl_p99_ms or 0.0
                     row.append(
-                        f"`{d.incumbent_ttft_ms:.1f} / {d.incumbent_tpot_ms:.2f} / {d.incumbent_tps:.1f}`"
+                        f"`{d.incumbent_ttft_ms:.1f} / {d.incumbent_tpot_ms:.2f} / "
+                        f"{inc_itl:.1f} / {d.incumbent_tps:.1f}`"
                     )
                     pct = f"**`{d.vs_incumbent_tps_pct:+.1f}%`**" if d.vs_incumbent_tps_pct is not None else "—"
                     row.append(pct)
@@ -221,8 +387,10 @@ def render_markdown_report(
                     row.extend(["—", "—"])
             if competitor is not None:
                 if d.competitor_tps is not None:
+                    comp_itl = d.competitor_itl_p99_ms or 0.0
                     row.append(
-                        f"`{d.competitor_ttft_ms:.1f} / {d.competitor_tpot_ms:.2f} / {d.competitor_tps:.1f}`"
+                        f"`{d.competitor_ttft_ms:.1f} / {d.competitor_tpot_ms:.2f} / "
+                        f"{comp_itl:.1f} / {d.competitor_tps:.1f}`"
                     )
                     pct = f"**`{d.vs_competitor_tps_pct:+.1f}%`**" if d.vs_competitor_tps_pct is not None else "—"
                     row.append(pct)

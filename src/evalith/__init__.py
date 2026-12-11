@@ -15,17 +15,26 @@ from evalith.schema import (
     ScenarioMetrics,
     ScenarioSpec,
     SuiteSpec,
+    TelemetryAnomaly,
     VerdictStatus,
 )
 
 __version__ = EVALITH_VERSION
 
-from evalith.analyze import AnalysisReportV1, analyze_ledger, load_ledger, render_analysis_markdown
+from evalith.analyze import (
+    AnalysisReportV1,
+    DecodeStallAlert,
+    analyze_ledger,
+    load_ledger,
+    render_analysis_markdown,
+)
+from evalith.compare import detect_telemetry_anomalies
 from evalith.funnel import FunnelResultV1, bootstrap_gain_ci, run_multi_fidelity_funnel
 from evalith.gdrive_sync import GDriveArchiveSync, GDriveSyncReport
 from evalith.logprob_probe import (
     LogprobFingerprintV1,
     capture_logprob_fingerprint,
+    capture_teacher_forced_logprob_fingerprint,
     compare_logprob_fingerprints,
 )
 
@@ -35,6 +44,7 @@ __all__ = [
     "BootstrapInterval",
     "ColdJitFinding",
     "ComparisonVerdict",
+    "DecodeStallAlert",
     "DeployProfileSpec",
     "EngineFingerprint",
     "FunnelResultV1",
@@ -49,11 +59,14 @@ __all__ = [
     "ScenarioMetrics",
     "ScenarioSpec",
     "SuiteSpec",
+    "TelemetryAnomaly",
     "VerdictStatus",
     "analyze_ledger",
     "bootstrap_gain_ci",
     "capture_logprob_fingerprint",
+    "capture_teacher_forced_logprob_fingerprint",
     "compare_logprob_fingerprints",
+    "detect_telemetry_anomalies",
     "load_ledger",
     "render_analysis_markdown",
     "run_multi_fidelity_funnel",

@@ -9,7 +9,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from evalith.client import OpenAIEndpointClient
-from evalith.compare import evaluate_verdict
+from evalith.compare import detect_telemetry_anomalies, evaluate_verdict
 from evalith.gates import run_gate_suite
 from evalith.logprob_probe import (
     LogprobFingerprintV1,
@@ -298,6 +298,7 @@ def run_multi_fidelity_funnel(
         gates=gate_res,
         scenarios=merged_metrics,
         cold_jit_findings=all_jit,
+        telemetry_anomalies=detect_telemetry_anomalies(merged_metrics, source="candidate"),
         logprob_drift=lp_drift,
     )
     weights = {s.scenario_id: s.weight for s in suite.scenarios}

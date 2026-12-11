@@ -62,9 +62,10 @@ evalith compare receipts/candidate_tp2.json \
   --incumbent receipts/zstep_v1.6.5_tp2.json \
   --competitor receipts/vllm_0.34_tp2.json
 
-# 6. Capture a BF16 top-K logprob reference & audit quantization/kernel drift
+# 6. Capture a BF16 top-K logprob reference & audit quantization/kernel drift (supports --teacher-forced & offline --candidate)
 evalith logprob-probe --endpoint http://127.0.0.1:18192 --model Qwen/Qwen4-35B-A3B --save receipts/bf16_lp.json
-evalith logprob-probe --endpoint http://127.0.0.1:18192 --model Qwen/Qwen4-35B-A3B --reference receipts/bf16_lp.json
+evalith logprob-probe --endpoint http://127.0.0.1:18192 --model Qwen/Qwen4-35B-A3B --reference receipts/bf16_lp.json --teacher-forced
+evalith logprob-probe --candidate receipts/cand_lp.json --reference receipts/bf16_lp.json
 
 # 7. Run L0 -> L1 -> L2 multi-fidelity early-stopping funnel with Bootstrap 95% CI
 evalith funnel \
@@ -90,13 +91,13 @@ evalith scrub-check baselines/
 ## Architecture
 
 - `src/evalith/schema.py` — Frozen `ReceiptV1` (`evalith.receipt.v1`), `ComparisonVerdict`, `LogprobDriftResult`, `BootstrapInterval`, `SuiteSpec`, `DeployProfileSpec`.
-- `src/evalith/gates.py` — Fail-stop greedy, repeated-filler needle, long-context needle, and concurrent misaligned APC gates.
-- `src/evalith/logprob_probe.py` — High-sensitivity greedy top-K logprob fingerprinting (JS/KL divergence & top-1 match rate).
+- `src/evalith/gates.py` — Fail-stop greedy, neutral-wording repeated-filler & long-context needle, misaligned concurrent APC, and dual APC telemetry (`cached_tokens` + warm/cold speedup).
+- `src/evalith/logprob_probe.py` — High-sensitivity greedy & `--teacher-forced` top-K logprob fingerprinting with prefix-aligned cascading drift detection.
 - `src/evalith/runner.py` — Auto-calibrated workload matrix runner (concurrency & RPS sweeps, prefix-cache hit warmup, cold-JIT detector).
 - `src/evalith/funnel.py` — Multi-fidelity L0 -> L1 -> L2 early-stopping funnel + non-parametric Bootstrap 95% CI.
-- `src/evalith/analyze.py` — Second-order ledger distillation (longitudinal regressions, cross-TP scaling audit, regime ROI ranker, failure clustering).
+- `src/evalith/analyze.py` — Second-order ledger distillation (longitudinal regressions, cross-TP scaling audit, regime ROI ranker, `ITL p99` decode stall alerts, telemetry anomaly filtering, failure clustering).
 - `src/evalith/deploy.py` — Safe remote Docker overlay sandbox with free-GPU detection and `try/finally` cleanup.
-- `src/evalith/compare.py` — Admission verdict engine, append-only ledger, and privacy-scrubbed PR Markdown renderer.
+- `src/evalith/compare.py` — Admission verdict engine (`TTFT / TPOT / ITL p99 / TPS`), telemetry sanity guard, append-only ledger, and privacy-scrubbed PR Markdown renderer.
 - `src/evalith/gdrive_sync.py` — Idempotent Google Drive full-archive sync (`evalith sync-gdrive`) with rate-limit retry and optional scrubbing.
 - `src/evalith/privacy.py` — RFC1918 IP, internal registry, credential, and host-path scrubber.
 - `baselines/` — Git-tracked, `scrub-check`-protected official baseline `ReceiptV1` artifacts and comparison reports. Full long-term archive lives in Google Drive (`evalith-archive`: https://drive.google.com/drive/folders/1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO).
