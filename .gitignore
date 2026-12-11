@@ -11,6 +11,7 @@ venv/
 receipts/*.json
 receipts/*.jsonl
 receipts/*.md
+receipts/*/
 !receipts/.gitkeep
 gdrive-sync-manifest.json
 profiles/local/

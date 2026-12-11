@@ -1,0 +1,154 @@
+{
+  "suite_id": "dsv41_sm120_tp8",
+  "description": "SM120 8xGPU DeepSeek-V4.1-Flash serving matrix (Plan 1: 8K/32K/128K-ctx 90% APC + Plan 2: concurrency/RPS) with fail-stop neutral needle & APC gates.",
+  "cold_jit_ratio_threshold": 1.25,
+  "gates": [
+    {
+      "case_id": "greedy_math",
+      "kind": "greedy_exact",
+      "prompt": "Compute 37 * 43 and give only the final integer.",
+      "expected_substring": "1591",
+      "max_tokens": 128
+    },
+    {
+      "case_id": "greedy_factual",
+      "kind": "greedy_exact",
+      "prompt": "What is the capital of France? Answer in one word.",
+      "expected_substring": "Paris",
+      "max_tokens": 128
+    },
+    {
+      "case_id": "needle_4k_repeated_cold",
+      "kind": "needle_repeated_cold",
+      "target_tokens": 4500,
+      "expected_substring": "739184",
+      "max_tokens": 512
+    },
+    {
+      "case_id": "needle_4k_repeated_warm_apc",
+      "kind": "needle_repeated_warm_apc",
+      "target_tokens": 4500,
+      "expected_substring": "739184",
+      "min_cached_tokens": 2048,
+      "max_tokens": 512
+    },
+    {
+      "case_id": "needle_32k_long_cold",
+      "kind": "needle_long_cold",
+      "target_tokens": 32768,
+      "expected_substring": "842917",
+      "max_tokens": 512
+    },
+    {
+      "case_id": "needle_32k_long_warm_apc",
+      "kind": "needle_long_warm_apc",
+      "target_tokens": 32768,
+      "expected_substring": "842917",
+      "min_cached_tokens": 16384,
+      "max_tokens": 512
+    },
+    {
+      "case_id": "misaligned_concurrent_apc",
+      "kind": "misaligned_concurrent_apc",
+      "target_tokens": 6000,
+      "expected_substring": "519283",
+      "min_cached_tokens": 2048,
+      "max_tokens": 512
+    }
+  ],
+  "scenarios": [
+    {
+      "scenario_id": "p1_8k_0pct_c1",
+      "title": "Plan1 8K / 0% / C1",
+      "input_tokens": 8192,
+      "output_tokens": 1024,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 1,
+      "weight": 1.0
+    },
+    {
+      "scenario_id": "p1_8k_0pct_c31",
+      "title": "Plan1 8K / 0% / C31",
+      "input_tokens": 8192,
+      "output_tokens": 1024,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 31,
+      "weight": 2.0,
+      "cold_jit_check": true
+    },
+    {
+      "scenario_id": "p1_32k_0pct_c1",
+      "title": "Plan1 32K / 0% / C1",
+      "input_tokens": 32768,
+      "output_tokens": 1024,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 1,
+      "weight": 1.5
+    },
+    {
+      "scenario_id": "p1_32k_0pct_c16",
+      "title": "Plan1 32K / 0% / C16",
+      "input_tokens": 32768,
+      "output_tokens": 1024,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 16,
+      "weight": 2.5
+    },
+    {
+      "scenario_id": "p1_128k_90pct_c4",
+      "title": "Plan1 128K-ctx / 90% / C4",
+      "input_tokens": 124928,
+      "output_tokens": 1024,
+      "prefix_hit_ratio": 0.9,
+      "concurrency": 4,
+      "weight": 1.5
+    },
+    {
+      "scenario_id": "p1_128k_90pct_c8",
+      "title": "Plan1 128K-ctx / 90% / C8",
+      "input_tokens": 124928,
+      "output_tokens": 1024,
+      "prefix_hit_ratio": 0.9,
+      "concurrency": 8,
+      "weight": 2.0
+    },
+    {
+      "scenario_id": "p2_2k_0pct_c1",
+      "title": "Plan2 2K / 0% / C1",
+      "input_tokens": 2071,
+      "output_tokens": 512,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 1,
+      "weight": 1.0
+    },
+    {
+      "scenario_id": "p2_2k_0pct_c8",
+      "title": "Plan2 2K / 0% / C8",
+      "input_tokens": 2071,
+      "output_tokens": 512,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 8,
+      "weight": 1.0
+    },
+    {
+      "scenario_id": "p2_1k_0pct_11.25rps",
+      "title": "Plan2 1K / 0% / 11.25 RPS",
+      "input_tokens": 1024,
+      "output_tokens": 128,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 64,
+      "num_requests": 112,
+      "arrival_rate_rps": 11.25,
+      "weight": 1.5
+    },
+    {
+      "scenario_id": "p2_128_0pct_c34",
+      "title": "Plan2 128 / 0% / C34",
+      "input_tokens": 128,
+      "output_tokens": 128,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 34,
+      "weight": 1.5
+    }
+  ]
+}
