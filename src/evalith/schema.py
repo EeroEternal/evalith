@@ -260,6 +260,10 @@ class DeployProfileSpec(BaseModel):
         description="Optional allowlist of GPU indices that may be allocated if free.",
     )
     docker_image: str = Field(min_length=1)
+    docker_gpus: bool = Field(
+        default=False,
+        description="Pass `--gpus device=<ids>` to `docker run` (required on NVIDIA hosts whose default Docker runtime is `runc`).",
+    )
     model_host_dir: str = Field(min_length=1)
     model_container_dir: str = "/model"
     container_repo_root: str = "/opt/zstep"

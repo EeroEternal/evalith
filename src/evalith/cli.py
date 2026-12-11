@@ -237,6 +237,11 @@ def sandbox_run_cmd(
     markdown_out: Path | None = typer.Option(None, "--markdown-out"),
     persist_cache_dir: str | None = typer.Option(None, "--persist-cache-dir"),
     keep_container: bool = typer.Option(False, "--keep-container"),
+    ssh_tunnel: bool = typer.Option(
+        False,
+        "--ssh-tunnel",
+        help="Forward remote serve_port to local loopback over SSH (required for NAT/port-forwarded GPU hosts).",
+    ),
 ) -> None:
     """Deploy candidate overlay onto free remote GPUs, run gates + suite, and always clean up."""
     prof = load_deploy_profile(profile)
@@ -249,13 +254,14 @@ def sandbox_run_cmd(
         overlay_repo=overlay.expanduser().resolve() if overlay else None,
         keep_container=keep_container,
         persist_cache_dir=persist_cache_dir,
+        ssh_tunnel=ssh_tunnel,
     ) as box:
         console.print(
             f"[green]Sandbox {box.container_name} ready on free GPUs {box.allocated_gpus} "
-            f"(port {prof.serve_port}).[/green]"
+            f"({box.endpoint_url}).[/green]"
         )
         run_cmd(
-            endpoint=f"http://{host}:{prof.serve_port}",
+            endpoint=box.endpoint_url,
             model=prof.model,
             suite=suite,
             engine=prof.engine,
