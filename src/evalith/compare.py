@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Literal
+import statistics
+from typing import Any, Literal
 
 from evalith.privacy import sanitize_receipt, sanitize_text
 from evalith.schema import (
+    BaselineDriftAssessment,
     ComparisonVerdict,
     ReceiptV1,
     RegressionPolicy,
@@ -21,6 +24,144 @@ def _pct_change(new: float, old: float | None) -> float | None:
     if old is None or old <= 0.0:
         return None
     return round(((new - old) / old) * 100.0, 2)
+
+
+def detect_systematic_baseline_drift(
+    history: Sequence[Mapping[str, Any]],
+    accepted_val: float | None,
+    *,
+    direction: Literal["max", "min"] = "max",
+    window: int = 6,
+    min_rejected_samples: int = 4,
+    min_drop_pct: float = 0.5,
+    max_drop_pct: float = 5.8,
+    max_cluster_spread_pct: float = 2.2,
+) -> BaselineDriftAssessment:
+    """Detect if recent rejected runs cluster tightly below an outlier/throttled incumbent baseline.
+
+    When >= ``min_rejected_samples`` rejected runs inside the last ``window`` trials all fall inside
+    ``[-max_drop_pct, -min_drop_pct]`` relative to ``accepted_val`` with a tight intra-cluster spread
+    (``<= max_cluster_spread_pct``), the incumbent baseline is likely an optimistic outlier or the host
+    has thermally/allocator-drifted, so recalibrating the incumbent prevents overnight false rejections.
+    """
+    if not isinstance(accepted_val, (int, float)) or float(accepted_val) <= 0.0:
+        return BaselineDriftAssessment(
+            drift_suspected=False,
+            direction=direction,
+            reason="Accepted incumbent metric is missing or non-positive.",
+        )
+
+    recent = list(history)[-max(1, int(window)) :]
+    measured_vals: list[float] = []
+    for entry in recent:
+        verdict_raw = str(entry.get("verdict") or entry.get("status") or "").strip().lower()
+        if verdict_raw not in {"reject", "rejected", "verify_rejected", "screen_rejected"}:
+            continue
+        raw_val = entry.get("measured_primary")
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) and float(raw_val) > 0.0:
+            measured_vals.append(float(raw_val))
+
+    ref = float(accepted_val)
+    if len(measured_vals) < min_rejected_samples:
+        return BaselineDriftAssessment(
+            drift_suspected=False,
+            sample_count=len(measured_vals),
+            accepted_value=round(ref, 4),
+            direction=direction,
+            reason=(
+                f"Insufficient rejected samples ({len(measured_vals)} < {min_rejected_samples}) "
+                "to diagnose systematic baseline drift."
+            ),
+        )
+
+    rel_deltas = [
+        round(((ref / v) - 1.0) * 100.0 if direction == "min" else ((v / ref) - 1.0) * 100.0, 3)
+        for v in measured_vals
+    ]
+    mean_v = statistics.mean(measured_vals)
+    spread_pct = ((max(measured_vals) - min(measured_vals)) / max(1e-6, mean_v)) * 100.0
+    all_in_band = all(-max_drop_pct <= d <= -min_drop_pct for d in rel_deltas)
+    suspected = all_in_band and spread_pct <= max_cluster_spread_pct
+    if suspected:
+        reason = (
+            f"Systematic baseline drift suspected: {len(measured_vals)} recent rejected runs "
+            f"clustered in [{min(rel_deltas):+.2f}%, {max(rel_deltas):+.2f}%] vs incumbent={ref:.3f} "
+            f"(spread={spread_pct:.2f}% <= {max_cluster_spread_pct:.2f}%); recommend incumbent recalibration."
+        )
+    else:
+        reason = (
+            f"No systematic drift: {len(measured_vals)} rejected runs in "
+            f"[{min(rel_deltas):+.2f}%, {max(rel_deltas):+.2f}%], spread={spread_pct:.2f}%."
+        )
+    return BaselineDriftAssessment(
+        drift_suspected=suspected,
+        sample_count=len(measured_vals),
+        accepted_value=round(ref, 4),
+        recent_mean_value=round(mean_v, 4),
+        rel_deltas_pct=rel_deltas,
+        cluster_spread_pct=round(spread_pct, 3),
+        direction=direction,
+        recommended_action="recalibrate_incumbent" if suspected else "none",
+        reason=reason,
+    )
+
+
+def _weighted_receipt_tps(
+    receipt: ReceiptV1,
+    scenario_ids: set[str],
+    scenario_weights: Mapping[str, float] | None = None,
+) -> float | None:
+    weights = scenario_weights or {}
+    num = 0.0
+    den = 0.0
+    for sc in receipt.scenarios:
+        if sc.scenario_id not in scenario_ids or sc.output_tps <= 0.0:
+            continue
+        w = float(weights.get(sc.scenario_id, 1.0))
+        num += w * sc.output_tps
+        den += w
+    if den <= 0.0:
+        return None
+    return num / den
+
+
+def detect_receipt_baseline_drift(
+    incumbent: ReceiptV1,
+    rejected_receipts: Sequence[ReceiptV1],
+    *,
+    scenario_weights: Mapping[str, float] | None = None,
+    window: int = 6,
+    min_rejected_samples: int = 4,
+    min_drop_pct: float = 0.5,
+    max_drop_pct: float = 5.8,
+    max_cluster_spread_pct: float = 2.2,
+) -> BaselineDriftAssessment:
+    """Run systematic baseline drift detection directly over saved ReceiptV1 artifacts."""
+    inc_ids = {s.scenario_id for s in incumbent.scenarios if s.output_tps > 0.0}
+    inc_primary = _weighted_receipt_tps(incumbent, inc_ids, scenario_weights)
+    if inc_primary is None:
+        return BaselineDriftAssessment(
+            drift_suspected=False,
+            direction="max",
+            reason="Incumbent receipt has no positive-TPS scenarios for drift detection.",
+        )
+
+    history: list[dict[str, Any]] = []
+    for rec in rejected_receipts:
+        val = _weighted_receipt_tps(rec, inc_ids, scenario_weights)
+        if val is not None:
+            history.append({"verdict": "reject", "measured_primary": val})
+
+    return detect_systematic_baseline_drift(
+        history,
+        inc_primary,
+        direction="max",
+        window=window,
+        min_rejected_samples=min_rejected_samples,
+        min_drop_pct=min_drop_pct,
+        max_drop_pct=max_drop_pct,
+        max_cluster_spread_pct=max_cluster_spread_pct,
+    )
 
 
 def detect_telemetry_anomalies(

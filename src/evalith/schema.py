@@ -212,6 +212,36 @@ class TelemetryAnomaly(BaseModel):
     source: Literal["candidate", "incumbent", "competitor"] = "candidate"
 
 
+class NoiseCalibrationV1(BaseModel):
+    """Self-calibrated hardware/quantization noise floor from c=1 vs c=N on the incumbent."""
+
+    calibration_concurrency: int = Field(default=6, ge=2)
+    baseline_mean_prob_diff: float = Field(default=0.0, ge=0.0)
+    baseline_p95_prob_diff: float = Field(default=0.0, ge=0.0)
+    baseline_weighted_kl: float = Field(default=0.0, ge=0.0)
+    baseline_mean_js: float = Field(default=0.0, ge=0.0)
+    baseline_max_token_kl: float = Field(default=0.0, ge=0.0)
+    tol_mean_prob_diff: float = Field(default=0.025, gt=0.0)
+    tol_p95_prob_diff: float = Field(default=0.095, gt=0.0)
+    tol_weighted_kl: float = Field(default=0.025, gt=0.0)
+    tol_mean_js: float = Field(default=0.02, gt=0.0)
+    tol_max_token_kl: float = Field(default=0.25, gt=0.0)
+
+
+class BaselineDriftAssessment(BaseModel):
+    """Detection verdict for systematic thermal/allocator drift below an outlier baseline."""
+
+    drift_suspected: bool = False
+    sample_count: int = 0
+    accepted_value: float = 0.0
+    recent_mean_value: float = 0.0
+    rel_deltas_pct: list[float] = Field(default_factory=list)
+    cluster_spread_pct: float = 0.0
+    direction: Literal["max", "min"] = "max"
+    recommended_action: Literal["none", "recalibrate_incumbent"] = "none"
+    reason: str = ""
+
+
 class LogprobDriftResult(BaseModel):
     """High-sensitivity token distribution drift check (for lossless/quantized verification)."""
 
@@ -223,10 +253,16 @@ class LogprobDriftResult(BaseModel):
     mean_js_divergence: float = 0.0
     max_token_kl: float = 0.0
     mean_abs_logprob_diff: float = 0.0
+    mean_prob_diff: float = 0.0
+    p95_prob_diff: float = 0.0
+    mean_weighted_kl: float = 0.0
     prefix_aligned_tokens: int = 0
     prefix_mean_js_divergence: float = 0.0
     prefix_max_token_kl: float = 0.0
     cascading_drift_detected: bool = False
+    require_bit_exact: bool = False
+    bit_exact_matched: bool = False
+    calibration: NoiseCalibrationV1 | None = None
     reason: str = ""
 
 

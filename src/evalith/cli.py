@@ -14,6 +14,7 @@ from evalith.agent_trace import run_agent_trace_suite
 from evalith.analyze import analyze_ledger, load_ledger, render_analysis_markdown
 from evalith.client import OpenAIEndpointClient
 from evalith.compare import (
+    detect_receipt_baseline_drift,
     detect_telemetry_anomalies,
     evaluate_verdict,
     load_receipt,
@@ -25,6 +26,7 @@ from evalith.funnel import run_multi_fidelity_funnel
 from evalith.gates import run_gate_suite
 from evalith.gdrive_sync import GDriveArchiveSync
 from evalith.logprob_probe import (
+    calibrate_incumbent_noise_floor,
     capture_logprob_fingerprint,
     capture_teacher_forced_logprob_fingerprint,
     compare_logprob_fingerprints,
@@ -429,6 +431,23 @@ def logprob_probe_cmd(
         help="Replay reference token prefixes step-by-step (eliminates cascading autoregressive drift).",
     ),
     max_steps: int = typer.Option(32, "--max-steps", min=1, max=256),
+    calibrate_concurrency: int | None = typer.Option(
+        None,
+        "--calibrate-concurrency",
+        min=2,
+        max=64,
+        help="Self-calibrate c=1 vs c=N inherent noise floor on the incumbent and embed in saved fingerprint.",
+    ),
+    require_bit_exact: bool = typer.Option(
+        False,
+        "--require-bit-exact",
+        help="Enforce strict bit-exact greedy token parity (zero ULP/KL tolerance).",
+    ),
+    changed_file: list[str] = typer.Option(
+        [],
+        "--changed-file",
+        help="Edited file path(s); control-plane-only edits automatically enforce bit-exact parity.",
+    ),
     max_mean_js: float = typer.Option(0.02, "--max-mean-js"),
     max_token_kl: float = typer.Option(0.25, "--max-token-kl"),
     min_top1_match: float = typer.Option(0.90, "--min-top1-match"),
@@ -457,6 +476,16 @@ def logprob_probe_cmd(
             fp = capture_logprob_fingerprint(
                 client, engine=engine, version=version, max_tokens=max_steps
             )
+        if calibrate_concurrency is not None:
+            cal = calibrate_incumbent_noise_floor(
+                client,
+                fp,
+                engine=engine,
+                version=version,
+                calibration_concurrency=calibrate_concurrency,
+                max_steps=max_steps,
+            )
+            fp = fp.model_copy(update={"noise_calibration": cal})
         if save_path is not None:
             save_logprob_fingerprint(fp, save_path)
             console.print(f"[green]Saved logprob fingerprint to {save_path}[/green]")
@@ -468,10 +497,29 @@ def logprob_probe_cmd(
             max_mean_js=max_mean_js,
             max_token_kl=max_token_kl,
             min_top1_match_rate=min_top1_match,
+            require_bit_exact=require_bit_exact,
+            changed_files=changed_file or None,
         )
         console.print_json(drift.model_dump_json())
         if not drift.passed:
             raise typer.Exit(code=1)
+
+
+@app.command("drift-check")
+def drift_check_cmd(
+    incumbent: Path = typer.Option(..., "--incumbent", help="Approved incumbent ReceiptV1 JSON."),
+    rejected: list[Path] = typer.Option(
+        ..., "--rejected", help="Chronological rejected ReceiptV1 JSON files (provide >=4)."
+    ),
+    window: int = typer.Option(6, "--window", min=4, max=32),
+) -> None:
+    """Detect systematic thermal/allocator baseline drift below an outlier incumbent receipt."""
+    inc_rec = load_receipt(incumbent)
+    rej_recs = [load_receipt(p) for p in rejected]
+    assessment = detect_receipt_baseline_drift(inc_rec, rej_recs, window=window)
+    console.print_json(assessment.model_dump_json())
+    if assessment.drift_suspected:
+        raise typer.Exit(code=1)
 
 
 @app.command("funnel")
