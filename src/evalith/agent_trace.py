@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import math
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -210,6 +211,7 @@ def compute_agent_trace_goodput(
     goodput_output_tokens = 0
     total_prompt_tokens = 0
     reusable_prompt_tokens = 0
+    reusable_cached_tokens = 0
     actual_cached_tokens = 0
     compaction_events = 0
     fork_events = 0
@@ -232,12 +234,12 @@ def compute_agent_trace_goodput(
         user_tps_list.append(user_tps)
 
         total_prompt_tokens += res.prompt_tokens
+        clamped_cached = min(max(0, res.cached_tokens), res.prompt_tokens)
+        actual_cached_tokens += clamped_cached
         reusable = min(turn.expected_reusable_tokens, res.prompt_tokens)
         if reusable > 0:
             reusable_prompt_tokens += reusable
-            actual_cached_tokens += min(res.cached_tokens, reusable)
-        else:
-            actual_cached_tokens += res.cached_tokens
+            reusable_cached_tokens += min(clamped_cached, reusable)
 
         meets_ttft = res.ttft_ms <= spec.ttft_slo_ms
         meets_tpot = res.tpot_ms <= spec.tpot_slo_ms
@@ -256,7 +258,7 @@ def compute_agent_trace_goodput(
     if reusable_prompt_tokens > 0:
         lost_kv_reuse = max(
             0.0,
-            (reusable_prompt_tokens - actual_cached_tokens) / float(reusable_prompt_tokens),
+            (reusable_prompt_tokens - reusable_cached_tokens) / float(reusable_prompt_tokens),
         )
     else:
         lost_kv_reuse = 0.0
@@ -307,11 +309,34 @@ def run_agent_trace_suite(
     run_nonce: str = "trace",
     progress_cb: Callable[[AgentTurnSpec, ChatCompletionResult], None] | None = None,
 ) -> AgentTraceGoodputMetrics:
-    """Replay synthesized multi-turn agent trajectories against a live OpenAI endpoint."""
+    """Replay synthesized multi-turn agent trajectories against a live OpenAI endpoint.
+
+    Forked sub-branches are submitted to the worker pool strictly after their parent
+    main branch completes `spec.fork_turn`, so forked turns realistically observe the
+    parent KV prefix without deadlocking even when `max_concurrency == 1`.
+    """
     trajectories = synthesize_agent_trace(spec, run_nonce=run_nonce)
 
-    def _run_branch(branch_turns: list[AgentTurnSpec]) -> list[tuple[AgentTurnSpec, ChatCompletionResult]]:
+    main_trajectories: list[list[AgentTurnSpec]] = []
+    forks_by_session: dict[str, list[list[AgentTurnSpec]]] = {}
+    for traj in trajectories:
+        if not traj:
+            continue
+        if traj[0].is_fork:
+            forks_by_session.setdefault(traj[0].session_id, []).append(traj)
+        else:
+            main_trajectories.append(traj)
+
+    pending_fork_futs: list[concurrent.futures.Future[list[tuple[AgentTurnSpec, ChatCompletionResult]]]] = []
+    futs_lock = threading.Lock()
+
+    def _run_branch(
+        pool: concurrent.futures.ThreadPoolExecutor,
+        branch_turns: list[AgentTurnSpec],
+        child_forks: list[list[AgentTurnSpec]] | None = None,
+    ) -> list[tuple[AgentTurnSpec, ChatCompletionResult]]:
         outcomes: list[tuple[AgentTurnSpec, ChatCompletionResult]] = []
+        forks_dispatched = False
         for turn in branch_turns:
             if turn.tool_pause_s > 0.0:
                 time.sleep(turn.tool_pause_s)
@@ -326,6 +351,17 @@ def run_agent_trace_suite(
             if progress_cb is not None:
                 progress_cb(turn, res)
             outcomes.append((turn, res))
+
+            if (
+                child_forks
+                and not forks_dispatched
+                and spec.fork_turn is not None
+                and turn.turn_index == spec.fork_turn
+            ):
+                forks_dispatched = True
+                with futs_lock:
+                    for fork_traj in child_forks:
+                        pending_fork_futs.append(pool.submit(_run_branch, pool, fork_traj, None))
         return outcomes
 
     t0 = time.perf_counter()
@@ -333,8 +369,22 @@ def run_agent_trace_suite(
     all_results: list[ChatCompletionResult] = []
     max_workers = max(1, min(spec.max_concurrency, len(trajectories)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futs = [pool.submit(_run_branch, traj) for traj in trajectories]
-        for fut in futs:
+        main_futs = [
+            pool.submit(
+                _run_branch,
+                pool,
+                traj,
+                forks_by_session.get(traj[0].session_id),
+            )
+            for traj in main_trajectories
+        ]
+        for fut in main_futs:
+            for turn, res in fut.result():
+                all_turns.append(turn)
+                all_results.append(res)
+        with futs_lock:
+            fork_futs = list(pending_fork_futs)
+        for fut in fork_futs:
             for turn, res in fut.result():
                 all_turns.append(turn)
                 all_results.append(res)

@@ -101,9 +101,10 @@ def test_compute_agent_trace_goodput_and_lost_kv_reuse() -> None:
     )
     turns = synthesize_agent_trace(spec, run_nonce="g1")[0]
     results = [
-        # Turn 1 (cold): meets SLO
+        # Turn 1 (cold, reusable=0): even if an external cache hit occurs (e.g. 150),
+        # it must NOT deflate lost_kv_reuse_ratio for warm turns.
         ChatCompletionResult(
-            ok=True, status_code=200, prompt_tokens=300, cached_tokens=0,
+            ok=True, status_code=200, prompt_tokens=300, cached_tokens=150,
             completion_tokens=100, ttft_ms=800.0, tpot_ms=10.0, wall_s=1.0,
         ),
         # Turn 2 (warm, expected reusable 300, only 240 cached -> 60 lost): meets SLO
@@ -125,33 +126,53 @@ def test_compute_agent_trace_goodput_and_lost_kv_reuse() -> None:
     # 200 SLO-compliant output tokens / 4.0s = 50.0 tok/s total -> 12.5 tok/s/GPU.
     assert m.goodput_output_tps == 50.0
     assert m.goodput_tps_per_gpu == 12.5
-    # Reusable = 300 + 400 = 700, cached = 240 + 360 = 600 -> lost = 100/700.
+    # Reusable = 300 + 400 = 700, warm reusable cached = 240 + 360 = 600 -> lost = 100/700
+    # (unaffected by Turn 1's external 150 cached tokens), while actual_cached_tokens = 750.
     assert m.reusable_prompt_tokens == 700
-    assert m.actual_cached_tokens == 600
+    assert m.actual_cached_tokens == 750
     assert m.lost_kv_reuse_ratio == round(100 / 700, 4)
 
 
 def test_run_agent_trace_suite_sends_agent_headers_and_tracks_events() -> None:
-    spec = AgentTraceSloSpec(
-        num_sessions=2,
-        turns_per_session=4,
-        system_prompt_tokens=64,
-        turn_delta_tokens=64,
-        output_tokens=16,
-        fork_turn=2,
-        compaction_turn=3,
-        max_concurrency=2,
-    )
-    client = _FakeAgentClient()
-    metrics = run_agent_trace_suite(client, spec, tp_size=2, run_nonce="live")
-    assert metrics.total_turns == 2 * (4 + 2)
-    assert metrics.completed_turns == metrics.total_turns
-    assert metrics.slo_compliant_turns == metrics.total_turns
-    assert metrics.compaction_events == 2
-    assert metrics.fork_events == 2
-    assert len(client.recorded_headers) == metrics.total_turns
-    assert all("x-agent-session-id" in h and "x-agent-branch-id" in h for h in client.recorded_headers)
-    assert sum(1 for h in client.recorded_headers if h.get("x-agent-branch-finish") == "1") == 4
+    for concurrency in (1, 4):
+        spec = AgentTraceSloSpec(
+            num_sessions=2,
+            turns_per_session=4,
+            system_prompt_tokens=64,
+            turn_delta_tokens=64,
+            output_tokens=16,
+            fork_turn=2,
+            compaction_turn=3,
+            max_concurrency=concurrency,
+        )
+        client = _FakeAgentClient()
+        event_log: list[tuple[str, str, int]] = []
+
+        def _on_turn(turn, _res) -> None:
+            event_log.append((turn.session_id, turn.branch_id, turn.turn_index))
+
+        metrics = run_agent_trace_suite(
+            client, spec, tp_size=2, run_nonce=f"live{concurrency}", progress_cb=_on_turn
+        )
+        assert metrics.total_turns == 2 * (4 + 2)
+        assert metrics.completed_turns == metrics.total_turns
+        assert metrics.slo_compliant_turns == metrics.total_turns
+        assert metrics.compaction_events == 2
+        assert metrics.fork_events == 2
+        assert len(client.recorded_headers) == metrics.total_turns
+        assert all(
+            "x-agent-session-id" in h and "x-agent-branch-id" in h
+            for h in client.recorded_headers
+        )
+        assert sum(1 for h in client.recorded_headers if h.get("x-agent-branch-finish") == "1") == 4
+
+        # Causal KV invariant: every forked branch turn 1 must execute strictly AFTER
+        # its parent main branch completes `fork_turn == 2`.
+        for sess_idx in range(spec.num_sessions):
+            sid = f"live{concurrency}-sess-{sess_idx}"
+            parent_fork_pos = event_log.index((sid, f"{sid}:main", 2))
+            child_first_pos = event_log.index((sid, f"{sid}:fork", 1))
+            assert child_first_pos > parent_fork_pos
 
 
 def test_receipt_v1_backward_compat_and_agent_trace_verdict_gating() -> None:
