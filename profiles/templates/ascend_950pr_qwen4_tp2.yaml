@@ -1,0 +1,60 @@
+# Copy to profiles/local/ and fill in your local image tag and model host path.
+# Never commit private host IPs, credentials, or internal registry URLs.
+profile_id: ascend_950pr_qwen4_tp2
+engine: zstep
+hardware: huawei-ascend-950pr
+model: Qwen/Qwen4-35B-A3B
+tp_size: 2
+total_host_gpus: 8
+allowed_gpu_ids: [0, 1, 2, 3, 4, 5, 6, 7]
+docker_image: quay.io/ascend/vllm-ascend:v0.32.0rc1-a5
+docker_gpus: false
+model_host_dir: /path/to/Qwen4-35B-A3B
+model_container_dir: /model
+container_repo_root: /opt/zstep
+serve_port: 18192
+ready_timeout_s: 900
+shm_size: 64g
+extra_mounts:
+  - /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro
+  - /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro
+env:
+  ZSTEP_BACKEND: ascend
+  ZSTEP_SPEC_METHOD: mtp
+  ZSTEP_NUM_SPEC_TOKENS: "3"
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  TASK_QUEUE_ENABLE: "1"
+serve_args:
+  - zstep
+  - serve
+  - --host
+  - 0.0.0.0
+  - --port
+  - "18192"
+  - --model-dir
+  - /model
+  - --served-model-name
+  - Qwen/Qwen4-35B-A3B
+  - --world-size
+  - "2"
+  - --python
+  - /usr/bin/python3
+  - --worker-root
+  - /opt/zstep/worker
+  - --max-model-len
+  - "131072"
+  - --max-seqs
+  - "64"
+  - --max-step-tokens
+  - "16384"
+  - --max-prefill-chunk
+  - "16384"
+  - --gpu-memory-utilization
+  - "0.90"
+  - --enable-prefix-caching
+  - --speculative-method
+  - mtp
+  - --num-speculative-tokens
+  - "3"
+  - --ready-timeout-secs
+  - "1800"

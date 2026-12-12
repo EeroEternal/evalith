@@ -31,7 +31,12 @@ def parse_occupied_gpu_ids(env_lines: str) -> set[int]:
         line = raw_line.strip()
         if not line:
             continue
-        for prefix in ("CUDA_VISIBLE_DEVICES=", "NVIDIA_VISIBLE_DEVICES=", "HGGC_VISIBLE_DEVICES="):
+        for prefix in (
+            "CUDA_VISIBLE_DEVICES=",
+            "NVIDIA_VISIBLE_DEVICES=",
+            "HGGC_VISIBLE_DEVICES=",
+            "ASCEND_RT_VISIBLE_DEVICES=",
+        ):
             if line.startswith(prefix):
                 val = line[len(prefix) :].strip()
                 if not val or val.lower() in ("none", "void", "all"):
@@ -194,6 +199,8 @@ def build_docker_run_cmd(
             f"NVIDIA_VISIBLE_DEVICES={gpu_csv}",
             "-e",
             f"HGGC_VISIBLE_DEVICES={gpu_csv}",
+            "-e",
+            f"ASCEND_RT_VISIBLE_DEVICES={gpu_csv}",
         ]
     )
     for cache_key in profile.cache_env_keys:
@@ -209,6 +216,8 @@ def build_docker_run_cmd(
             f"{remote_cache_dir}:/tmp/evalith_cache",
         ]
     )
+    for mount in profile.extra_mounts:
+        cmd.extend(["-v", mount])
     for rel in overlay_rel_paths:
         src = f"{remote_overlay_dir}/{rel}"
         dst = f"{profile.container_repo_root.rstrip('/')}/{rel}"
