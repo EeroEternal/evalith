@@ -268,30 +268,71 @@ def evaluate_verdict(
         round(weighted_gain_num / weighted_gain_den, 2) if weighted_gain_den > 0.0 else None
     )
 
+    # Agent-Trace Strict SLO Goodput comparison (Phase 3) when receipts carry `agent_trace`.
+    agent_goodput_gain: float | None = None
+    cand_at = candidate.agent_trace
+    inc_at = incumbent.agent_trace if incumbent is not None else None
+    if cand_at is not None:
+        if cand_at.total_turns > 0:
+            turn_completion = cand_at.completed_turns / float(cand_at.total_turns)
+            if turn_completion < pol.min_completion_rate:
+                any_regression = True
+                reasons.append(
+                    f"agent_trace: turn completion_rate={turn_completion:.3f} < {pol.min_completion_rate:.3f}"
+                )
+        if inc_at is not None:
+            agent_goodput_gain = _pct_change(
+                cand_at.goodput_output_tps, inc_at.goodput_output_tps
+            )
+            if (
+                agent_goodput_gain is not None
+                and agent_goodput_gain < -pol.max_goodput_regression_pct
+            ):
+                any_regression = True
+                reasons.append(
+                    f"agent_trace: strict-SLO goodput regressed {agent_goodput_gain:+.2f}% "
+                    f"(limit -{pol.max_goodput_regression_pct:.1f}%)"
+                )
+            lost_kv_delta_pp = (
+                cand_at.lost_kv_reuse_ratio - inc_at.lost_kv_reuse_ratio
+            ) * 100.0
+            if lost_kv_delta_pp > pol.max_lost_kv_reuse_regression_pct:
+                any_regression = True
+                reasons.append(
+                    f"agent_trace: lost_kv_reuse_ratio increased +{lost_kv_delta_pp:.2f}pp "
+                    f"({inc_at.lost_kv_reuse_ratio * 100:.1f}% -> {cand_at.lost_kv_reuse_ratio * 100:.1f}%, "
+                    f"limit +{pol.max_lost_kv_reuse_regression_pct:.1f}pp)"
+                )
+
+    primary_gain = weighted_tps_gain if weighted_tps_gain is not None else agent_goodput_gain
+
     if (pol.require_gates_pass and not candidate.gates.passed) or any_regression:
         status = VerdictStatus.REJECTED
     elif incumbent is None:
         status = VerdictStatus.ACCEPTED if candidate.gates.passed else VerdictStatus.REJECTED
         if not reasons:
             reasons.append("Gates passed; no incumbent provided for relative regression check.")
-    elif weighted_tps_gain is None:
+    elif primary_gain is None:
         status = VerdictStatus.INCONCLUSIVE
-        reasons.append("No overlapping scenarios between candidate and incumbent.")
-    elif weighted_tps_gain >= pol.min_weighted_tps_gain_pct:
+        reasons.append("No overlapping scenarios or agent-trace metrics between candidate and incumbent.")
+    elif primary_gain >= pol.min_weighted_tps_gain_pct:
         status = VerdictStatus.ACCEPTED
+        metric_name = "Weighted TPS" if weighted_tps_gain is not None else "Agent-Trace goodput"
         reasons.append(
-            f"Weighted TPS gain {weighted_tps_gain:+.2f}% >= {pol.min_weighted_tps_gain_pct:.1f}% "
+            f"{metric_name} gain {primary_gain:+.2f}% >= {pol.min_weighted_tps_gain_pct:.1f}% "
             "with zero regressions and 100% gate pass."
         )
     else:
         status = VerdictStatus.REJECTED
+        metric_name = "Weighted TPS" if weighted_tps_gain is not None else "Agent-Trace goodput"
         reasons.append(
-            f"Weighted TPS gain {weighted_tps_gain:+.2f}% < {pol.min_weighted_tps_gain_pct:.1f}%."
+            f"{metric_name} gain {primary_gain:+.2f}% < {pol.min_weighted_tps_gain_pct:.1f}%."
         )
 
     return ComparisonVerdict(
         status=status,
         weighted_tps_gain_pct=weighted_tps_gain,
+        agent_trace_goodput_gain_pct=agent_goodput_gain,
         gates_passed=candidate.gates.passed,
         reasons=reasons,
         cold_jit_warnings=list(candidate.cold_jit_findings),
@@ -340,6 +381,11 @@ def render_markdown_report(
     ]
     if verdict.weighted_tps_gain_pct is not None:
         lines.append(f"- **Weighted TPS Gain vs Incumbent**: `{verdict.weighted_tps_gain_pct:+.2f}%`")
+    if verdict.agent_trace_goodput_gain_pct is not None:
+        lines.append(
+            f"- **Agent-Trace Strict-SLO Goodput Gain vs Incumbent**: "
+            f"`{verdict.agent_trace_goodput_gain_pct:+.2f}%`"
+        )
     for r in verdict.reasons:
         lines.append(f"- **Note**: {r}")
 
@@ -397,5 +443,25 @@ def render_markdown_report(
                 else:
                     row.extend(["—", "—"])
             lines.append("| " + " | ".join(row) + " |")
+
+    if candidate.agent_trace is not None:
+        at = candidate.agent_trace
+        lines.append("")
+        lines.append("#### Agent-Trace Strict SLO Goodput")
+        lines.append(
+            "| SLO (TTFT / TPOT) | Goodput Ratio | Goodput TPS | Goodput TPS/GPU | "
+            "TTFT p50/p95/p99 (ms) | TPOT p50/p95 (ms) | Lost KV Reuse | Compactions / Forks |"
+        )
+        lines.append("|---|---|---|---|---|---|---|---|")
+        lines.append(
+            f"| `<= {at.ttft_slo_ms:.0f}ms / <= {at.tpot_slo_ms:.1f}ms` "
+            f"| `{at.strict_slo_goodput_ratio * 100:.1f}%` (`{at.slo_compliant_turns}/{at.total_turns}`) "
+            f"| `{at.goodput_output_tps:.1f}` "
+            f"| `{at.goodput_tps_per_gpu:.2f}` "
+            f"| `{at.ttft_p50_ms:.1f} / {at.ttft_p95_ms:.1f} / {at.ttft_p99_ms:.1f}` "
+            f"| `{at.tpot_p50_ms:.2f} / {at.tpot_p95_ms:.2f}` "
+            f"| `{at.lost_kv_reuse_ratio * 100:.1f}%` "
+            f"| `{at.compaction_events} / {at.fork_events}` |"
+        )
 
     return sanitize_text("\n".join(lines) + "\n")

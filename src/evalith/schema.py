@@ -97,6 +97,68 @@ class ScenarioSpec(BaseModel):
         return self
 
 
+class AgentTraceSloSpec(BaseModel):
+    """Multi-turn coding-agent trace specification with strict TTFT/TPOT SLO budgets."""
+
+    ttft_slo_ms: float = Field(default=5000.0, gt=0.0)
+    tpot_slo_ms: float = Field(default=40.0, gt=0.0)
+    min_median_user_tps: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Optional per-turn minimum decode speed (tok/s) for strict SLO compliance.",
+    )
+    num_sessions: int = Field(default=8, ge=1)
+    turns_per_session: int = Field(default=8, ge=2)
+    system_prompt_tokens: int = Field(default=2048, ge=64)
+    turn_delta_tokens: int = Field(default=1024, ge=32)
+    output_tokens: int = Field(default=128, ge=1)
+    compaction_turn: int | None = Field(
+        default=5,
+        ge=2,
+        description="1-based turn index where context compaction rewrites history prefix.",
+    )
+    fork_turn: int | None = Field(
+        default=3,
+        ge=2,
+        description="1-based turn index where a parallel sub-agent branch forks off.",
+    )
+    tool_pause_s: float = Field(default=0.0, ge=0.0)
+    max_concurrency: int = Field(default=8, ge=1)
+
+
+class AgentTraceGoodputMetrics(BaseModel):
+    """Measured strict-SLO goodput and KV reuse telemetry over a multi-turn agent trace."""
+
+    suite_id: str
+    ttft_slo_ms: float
+    tpot_slo_ms: float
+    min_median_user_tps: float = 0.0
+    num_sessions: int
+    total_turns: int
+    completed_turns: int
+    slo_compliant_turns: int
+    strict_slo_goodput_ratio: float
+    goodput_output_tps: float
+    goodput_tps_per_gpu: float
+    total_prompt_tokens: int
+    reusable_prompt_tokens: int
+    actual_cached_tokens: int
+    lost_kv_reuse_ratio: float
+    prefix_cache_hit_rate: float
+    l1_hit_rate: float | None = None
+    l2_hit_rate: float | None = None
+    swa_l2_bytes_saved_pct: float | None = None
+    compaction_events: int = 0
+    fork_events: int = 0
+    ttft_p50_ms: float
+    ttft_p95_ms: float
+    ttft_p99_ms: float
+    tpot_p50_ms: float
+    tpot_p95_ms: float
+    median_user_tps: float
+    wall_s: float
+
+
 class SuiteSpec(BaseModel):
     """Full declarative evaluation suite combining fail-stop gates and serving scenarios."""
 
@@ -104,6 +166,7 @@ class SuiteSpec(BaseModel):
     description: str = ""
     gates: list[GateCaseSpec] = Field(default_factory=list)
     scenarios: list[ScenarioSpec] = Field(default_factory=list)
+    agent_trace: AgentTraceSloSpec | None = None
     cold_jit_ratio_threshold: float = Field(default=1.25, gt=1.0)
 
 
@@ -193,6 +256,7 @@ class ReceiptV1(BaseModel):
     cold_jit_findings: list[ColdJitFinding] = Field(default_factory=list)
     telemetry_anomalies: list[TelemetryAnomaly] = Field(default_factory=list)
     logprob_drift: LogprobDriftResult | None = None
+    agent_trace: AgentTraceGoodputMetrics | None = None
     notes: str = ""
 
     def scenario_map(self) -> dict[str, ScenarioMetrics]:
@@ -237,6 +301,16 @@ class RegressionPolicy(BaseModel):
         ge=0.0,
         description="Minimum weighted TPS gain (%) to earn ACCEPTED over incumbent.",
     )
+    max_goodput_regression_pct: float = Field(
+        default=3.0,
+        ge=0.0,
+        description="Maximum allowed Agent-Trace strict-SLO goodput TPS drop (%) before REJECTED.",
+    )
+    max_lost_kv_reuse_regression_pct: float = Field(
+        default=5.0,
+        ge=0.0,
+        description="Maximum allowed percentage-point increase in lost_kv_reuse_ratio before REJECTED.",
+    )
     min_completion_rate: float = Field(default=0.99, gt=0.0, le=1.0)
     require_gates_pass: bool = True
     reject_telemetry_anomalies: bool = True
@@ -278,6 +352,7 @@ class ComparisonVerdict(BaseModel):
     schema_version: Literal["evalith.verdict.v1"] = "evalith.verdict.v1"
     status: VerdictStatus
     weighted_tps_gain_pct: float | None = None
+    agent_trace_goodput_gain_pct: float | None = None
     gates_passed: bool
     reasons: list[str] = Field(default_factory=list)
     cold_jit_warnings: list[ColdJitFinding] = Field(default_factory=list)

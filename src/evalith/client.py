@@ -78,6 +78,7 @@ class OpenAIEndpointClient:
         ignore_eos: bool = False,
         logprobs: bool = False,
         top_logprobs: int = 5,
+        extra_headers: dict[str, str] | None = None,
     ) -> ChatCompletionResult:
         return self.chat_completion_messages(
             [{"role": "user", "content": prompt}],
@@ -87,6 +88,7 @@ class OpenAIEndpointClient:
             ignore_eos=ignore_eos,
             logprobs=logprobs,
             top_logprobs=top_logprobs,
+            extra_headers=extra_headers,
         )
 
     def chat_completion_messages(
@@ -101,6 +103,7 @@ class OpenAIEndpointClient:
         top_logprobs: int = 5,
         continue_final_message: bool = False,
         add_generation_prompt: bool | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> ChatCompletionResult:
         payload: dict[str, object] = {
             "model": self.model,
@@ -125,10 +128,13 @@ class OpenAIEndpointClient:
             payload["stream_options"] = {"include_usage": True}
 
         body = json.dumps(payload).encode("utf-8")
+        headers = self._headers()
+        if extra_headers:
+            headers.update(extra_headers)
         req = urllib.request.Request(
             f"{self.base_url}/v1/chat/completions",
             data=body,
-            headers=self._headers(),
+            headers=headers,
         )
         t0 = time.perf_counter()
         try:
