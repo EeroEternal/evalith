@@ -385,6 +385,12 @@ class DeployProfileSpec(BaseModel):
     ready_timeout_s: int = Field(default=900, ge=30)
     shm_size: str = "128g"
     env: dict[str, str] = Field(default_factory=dict)
+    extra_mounts: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional extra Docker bind mounts (`host:container[:ro]`), e.g. Ascend driver/npu-smi."
+        ),
+    )
     serve_args: list[str] = Field(default_factory=list)
     cache_env_keys: tuple[str, ...] = (
         "TORCH_EXTENSIONS_DIR",
