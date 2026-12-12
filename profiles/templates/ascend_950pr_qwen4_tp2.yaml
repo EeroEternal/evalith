@@ -22,7 +22,6 @@ env:
   ZSTEP_BACKEND: ascend
   ZSTEP_SPEC_METHOD: mtp
   ZSTEP_NUM_SPEC_TOKENS: "3"
-  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
   TASK_QUEUE_ENABLE: "1"
 serve_args:
   - zstep
