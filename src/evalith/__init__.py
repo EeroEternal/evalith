@@ -2,6 +2,8 @@
 
 from evalith.schema import (
     EVALITH_VERSION,
+    AgentTraceGoodputMetrics,
+    AgentTraceSloSpec,
     BootstrapInterval,
     ColdJitFinding,
     ComparisonVerdict,
@@ -21,6 +23,12 @@ from evalith.schema import (
 
 __version__ = EVALITH_VERSION
 
+from evalith.agent_trace import (
+    AgentTurnSpec,
+    compute_agent_trace_goodput,
+    run_agent_trace_suite,
+    synthesize_agent_trace,
+)
 from evalith.analyze import (
     AnalysisReportV1,
     DecodeStallAlert,
@@ -40,6 +48,9 @@ from evalith.logprob_probe import (
 
 __all__ = [
     "__version__",
+    "AgentTraceGoodputMetrics",
+    "AgentTraceSloSpec",
+    "AgentTurnSpec",
     "AnalysisReportV1",
     "BootstrapInterval",
     "ColdJitFinding",
@@ -66,8 +77,11 @@ __all__ = [
     "capture_logprob_fingerprint",
     "capture_teacher_forced_logprob_fingerprint",
     "compare_logprob_fingerprints",
+    "compute_agent_trace_goodput",
     "detect_telemetry_anomalies",
     "load_ledger",
     "render_analysis_markdown",
+    "run_agent_trace_suite",
     "run_multi_fidelity_funnel",
+    "synthesize_agent_trace",
 ]

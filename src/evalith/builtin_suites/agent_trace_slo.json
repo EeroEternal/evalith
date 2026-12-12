@@ -1,0 +1,44 @@
+{
+  "suite_id": "agent_trace_slo",
+  "description": "Multi-turn coding-agent trace suite with branch forking, context compaction, and strict TTFT/TPOT SLO goodput & lost KV reuse auditing.",
+  "cold_jit_ratio_threshold": 1.25,
+  "gates": [
+    {
+      "case_id": "greedy_math",
+      "kind": "greedy_exact",
+      "prompt": "Compute 37 * 43 and give only the final integer.",
+      "expected_substring": "1591",
+      "max_tokens": 128
+    },
+    {
+      "case_id": "needle_4k_repeated_cold",
+      "kind": "needle_repeated_cold",
+      "target_tokens": 4500,
+      "expected_substring": "739184",
+      "max_tokens": 512
+    },
+    {
+      "case_id": "needle_4k_repeated_warm_apc",
+      "kind": "needle_repeated_warm_apc",
+      "target_tokens": 4500,
+      "expected_substring": "739184",
+      "min_cached_tokens": 2048,
+      "max_tokens": 512
+    }
+  ],
+  "scenarios": [],
+  "agent_trace": {
+    "ttft_slo_ms": 5000.0,
+    "tpot_slo_ms": 40.0,
+    "min_median_user_tps": 0.0,
+    "num_sessions": 8,
+    "turns_per_session": 8,
+    "system_prompt_tokens": 2048,
+    "turn_delta_tokens": 1024,
+    "output_tokens": 128,
+    "compaction_turn": 5,
+    "fork_turn": 3,
+    "tool_pause_s": 0.0,
+    "max_concurrency": 8
+  }
+}

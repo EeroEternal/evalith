@@ -10,6 +10,7 @@ from rich.console import Console
 from rich.table import Table
 
 from evalith import __version__
+from evalith.agent_trace import run_agent_trace_suite
 from evalith.analyze import analyze_ledger, load_ledger, render_analysis_markdown
 from evalith.client import OpenAIEndpointClient
 from evalith.compare import (
@@ -33,6 +34,7 @@ from evalith.logprob_probe import (
 from evalith.privacy import find_privacy_violations
 from evalith.runner import run_suite_scenarios
 from evalith.schema import (
+    AgentTraceSloSpec,
     EngineFingerprint,
     GateSuiteResult,
     ReceiptV1,
@@ -199,6 +201,102 @@ def run_cmd(
         competitor=comp_rec,
         policy=policy,
         scenario_weights=weights,
+    )
+    md = render_markdown_report(receipt, verdict, incumbent=inc_rec, competitor=comp_rec)
+    console.print("\n" + md)
+    if markdown_out is not None:
+        markdown_out.parent.mkdir(parents=True, exist_ok=True)
+        markdown_out.write_text(md, encoding="utf-8")
+    if verdict.status == VerdictStatus.REJECTED:
+        raise typer.Exit(code=1)
+
+
+@app.command("agent-trace")
+def agent_trace_cmd(
+    endpoint: str = typer.Option(..., "--endpoint", help="OpenAI-compatible base URL."),
+    model: str = typer.Option(..., "--model", help="Served model name."),
+    suite: str = typer.Option("agent_trace_slo", "--suite", help="Suite ID or YAML/JSON path."),
+    engine: str = typer.Option("zstep", "--engine", help="Engine label (zstep, xengine, vllm)."),
+    version: str = typer.Option("dev", "--version", help="Engine version or git SHA."),
+    hardware: str = typer.Option("unknown", "--hardware", help="Hardware label."),
+    tp_size: int = typer.Option(1, "--tp-size", min=1),
+    api_key: str | None = typer.Option(None, "--api-key", envvar="EVALITH_API_KEY"),
+    skip_gates: bool = typer.Option(False, "--skip-gates"),
+    ttft_slo_ms: float | None = typer.Option(None, "--ttft-slo-ms"),
+    tpot_slo_ms: float | None = typer.Option(None, "--tpot-slo-ms"),
+    num_sessions: int | None = typer.Option(None, "--num-sessions", min=1),
+    turns_per_session: int | None = typer.Option(None, "--turns-per-session", min=2),
+    incumbent: Path | None = typer.Option(None, "--incumbent"),
+    competitor: Path | None = typer.Option(None, "--competitor"),
+    save_receipt_path: Path | None = typer.Option(None, "--save-receipt"),
+    ledger_path: Path | None = typer.Option(None, "--ledger"),
+    markdown_out: Path | None = typer.Option(None, "--markdown-out"),
+    allow_inferred_apc: bool = typer.Option(False, "--allow-inferred-apc"),
+) -> None:
+    """Run fail-stop gates + multi-turn agent-trace Strict SLO Goodput replay."""
+    spec = load_suite(suite)
+    trace_spec = spec.agent_trace or AgentTraceSloSpec()
+    updates: dict[str, object] = {}
+    if ttft_slo_ms is not None:
+        updates["ttft_slo_ms"] = ttft_slo_ms
+    if tpot_slo_ms is not None:
+        updates["tpot_slo_ms"] = tpot_slo_ms
+    if num_sessions is not None:
+        updates["num_sessions"] = num_sessions
+    if turns_per_session is not None:
+        updates["turns_per_session"] = turns_per_session
+    if updates:
+        trace_spec = trace_spec.model_copy(update=updates)
+
+    run_id = uuid.uuid4().hex[:10]
+    client = OpenAIEndpointClient(endpoint, model, api_key=api_key)
+    if not client.check_health():
+        console.print(f"[red]Endpoint unhealthy or unreachable: {endpoint}[/red]")
+        raise typer.Exit(code=2)
+
+    if skip_gates:
+        gate_res = GateSuiteResult(passed=False, failed_case_ids=["gates_skipped"])
+    else:
+        gate_res = run_gate_suite(
+            client,
+            spec.gates or None,
+            fail_fast=False,
+            allow_inferred_apc=allow_inferred_apc,
+        )
+        _print_gate_table(gate_res)
+        if not gate_res.passed:
+            console.print("[red]Fail-stop: accuracy/APC gate failed; aborting agent-trace run.[/red]")
+            raise typer.Exit(code=1)
+
+    metrics = run_agent_trace_suite(
+        client,
+        trace_spec,
+        suite_id=spec.suite_id,
+        tp_size=tp_size,
+        run_nonce=run_id,
+    )
+    receipt = ReceiptV1(
+        evalith_version=__version__,
+        run_id=run_id,
+        suite_id=spec.suite_id,
+        fingerprint=EngineFingerprint(
+            engine=engine,
+            version=version,
+            model=model,
+            hardware=hardware,
+            tp_size=tp_size,
+        ),
+        gates=gate_res,
+        agent_trace=metrics,
+    )
+    if save_receipt_path is not None:
+        receipt = save_receipt(receipt, save_receipt_path, ledger_path=ledger_path)
+
+    inc_rec = load_receipt(incumbent) if incumbent is not None else None
+    comp_rec = load_receipt(competitor) if competitor is not None else None
+    policy = RegressionPolicy(require_gates_pass=not skip_gates)
+    verdict = evaluate_verdict(
+        receipt, incumbent=inc_rec, competitor=comp_rec, policy=policy
     )
     md = render_markdown_report(receipt, verdict, incumbent=inc_rec, competitor=comp_rec)
     console.print("\n" + md)
