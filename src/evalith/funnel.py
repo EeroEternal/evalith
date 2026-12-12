@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import random
 import subprocess
 from typing import Literal
@@ -14,6 +15,7 @@ from evalith.gates import run_gate_suite
 from evalith.logprob_probe import (
     LogprobFingerprintV1,
     capture_logprob_fingerprint,
+    capture_teacher_forced_logprob_fingerprint,
     compare_logprob_fingerprints,
 )
 from evalith.runner import CalibratedPromptBuilder, percentile, run_suite_scenarios
@@ -24,6 +26,7 @@ from evalith.schema import (
     EngineFingerprint,
     GateSuiteResult,
     LogprobDriftResult,
+    NoiseCalibrationV1,
     ReceiptV1,
     RegressionPolicy,
     ScenarioMetrics,
@@ -158,6 +161,9 @@ def run_multi_fidelity_funnel(
     incumbent: ReceiptV1 | None = None,
     competitor: ReceiptV1 | None = None,
     ref_logprob_fp: LogprobFingerprintV1 | None = None,
+    noise_calibration: NoiseCalibrationV1 | None = None,
+    require_bit_exact: bool = False,
+    changed_files: Sequence[str] | None = None,
     policy: RegressionPolicy | None = None,
     l2_repeats: int = 1,
     progress_cb=None,
@@ -196,10 +202,24 @@ def run_multi_fidelity_funnel(
     gate_res: GateSuiteResult = run_gate_suite(client, suite.gates or None, fail_fast=False)
     lp_drift: LogprobDriftResult | None = None
     if gate_res.passed and ref_logprob_fp is not None:
-        cand_lp = capture_logprob_fingerprint(
-            client, engine=fingerprint.engine, version=fingerprint.version
+        if ref_logprob_fp.mode == "teacher_forced":
+            cand_lp = capture_teacher_forced_logprob_fingerprint(
+                client,
+                ref_logprob_fp,
+                engine=fingerprint.engine,
+                version=fingerprint.version,
+            )
+        else:
+            cand_lp = capture_logprob_fingerprint(
+                client, engine=fingerprint.engine, version=fingerprint.version
+            )
+        lp_drift = compare_logprob_fingerprints(
+            cand_lp,
+            ref_logprob_fp,
+            calibration=noise_calibration,
+            require_bit_exact=require_bit_exact,
+            changed_files=changed_files,
         )
-        lp_drift = compare_logprob_fingerprints(cand_lp, ref_logprob_fp)
 
     if not gate_res.passed or (lp_drift is not None and not lp_drift.passed):
         reasons: list[str] = []
