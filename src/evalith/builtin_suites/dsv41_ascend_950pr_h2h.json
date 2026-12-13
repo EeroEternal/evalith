@@ -1,0 +1,115 @@
+{
+  "suite_id": "dsv41_ascend_950pr_h2h",
+  "description": "8x Huawei Ascend 950PR DeepSeek-V4.1-Flash head-to-head correctness (7 fail-stop gates: math, factual, 4K/32K cold+warm APC needle, misaligned concurrent APC) and serving matrix (b1/c10/c32/c64/l4k/l32k-apc90).",
+  "cold_jit_ratio_threshold": 1.25,
+  "gates": [
+    {
+      "case_id": "greedy_math",
+      "kind": "greedy_exact",
+      "prompt": "Compute 37 * 43 and give only the final integer.",
+      "expected_substring": "1591",
+      "max_tokens": 128
+    },
+    {
+      "case_id": "greedy_factual",
+      "kind": "greedy_exact",
+      "prompt": "What is the capital of France? Answer in one word.",
+      "expected_substring": "Paris",
+      "max_tokens": 128
+    },
+    {
+      "case_id": "needle_4k_repeated_cold",
+      "kind": "needle_repeated_cold",
+      "target_tokens": 4500,
+      "expected_substring": "739184",
+      "max_tokens": 512
+    },
+    {
+      "case_id": "needle_4k_repeated_warm_apc",
+      "kind": "needle_repeated_warm_apc",
+      "target_tokens": 4500,
+      "expected_substring": "739184",
+      "min_cached_tokens": 2048,
+      "max_tokens": 512
+    },
+    {
+      "case_id": "needle_32k_long_cold",
+      "kind": "needle_long_cold",
+      "target_tokens": 32768,
+      "expected_substring": "842917",
+      "max_tokens": 512
+    },
+    {
+      "case_id": "needle_32k_long_warm_apc",
+      "kind": "needle_long_warm_apc",
+      "target_tokens": 32768,
+      "expected_substring": "842917",
+      "min_cached_tokens": 16384,
+      "max_tokens": 512
+    },
+    {
+      "case_id": "misaligned_concurrent_apc",
+      "kind": "misaligned_concurrent_apc",
+      "target_tokens": 6000,
+      "expected_substring": "519283",
+      "min_cached_tokens": 2048,
+      "max_tokens": 512
+    }
+  ],
+  "scenarios": [
+    {
+      "scenario_id": "b1_128_256",
+      "title": "B1 128->256 / C1",
+      "input_tokens": 128,
+      "output_tokens": 256,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 1,
+      "weight": 1.0
+    },
+    {
+      "scenario_id": "c10_128_256",
+      "title": "C10 128->256 / C10",
+      "input_tokens": 128,
+      "output_tokens": 256,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 10,
+      "weight": 1.5
+    },
+    {
+      "scenario_id": "c32_128_256",
+      "title": "C32 128->256 / C32",
+      "input_tokens": 128,
+      "output_tokens": 256,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 32,
+      "weight": 2.0
+    },
+    {
+      "scenario_id": "c64_128_256",
+      "title": "C64 128->256 / C64",
+      "input_tokens": 128,
+      "output_tokens": 256,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 64,
+      "weight": 2.5
+    },
+    {
+      "scenario_id": "l4k_4096_256_c4",
+      "title": "L4K 4096->256 / C4",
+      "input_tokens": 4096,
+      "output_tokens": 256,
+      "prefix_hit_ratio": 0.0,
+      "concurrency": 4,
+      "weight": 1.5
+    },
+    {
+      "scenario_id": "l32k_32768_256_apc90_c2",
+      "title": "L32K 32K->256 / 90% APC / C2",
+      "input_tokens": 32768,
+      "output_tokens": 256,
+      "prefix_hit_ratio": 0.9,
+      "concurrency": 2,
+      "weight": 1.5
+    }
+  ]
+}
