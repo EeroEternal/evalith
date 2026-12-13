@@ -13,6 +13,7 @@ This directory stores **sanitized, version-controlled official baseline receipts
 
 - **Evalith Archive Root (`evalith-archive`)**: https://drive.google.com/drive/folders/1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO (`folder-id`: `1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO`)
 - **TP=2 Initial Archive (`ppu-zw810e/qwen4-35b-a3b/tp2`)**: https://drive.google.com/drive/folders/152io7cNeotVKc2aKr5bYap6UmqpBwRgX
+- **Ascend 950PR 8× Archive (`ascend-950pr/deepseek-v41-flash/tp8`)**: https://drive.google.com/drive/folders/1LjLov5UnvAy_HfEZ6ULzylAWPEq0Ws7P
 - **Evolith Repo**: https://github.com/EeroEternal/evolith
 - **Evolith RSI Archive (Google Drive)**: https://drive.google.com/drive/folders/1iKYeTEqklUeSbzb6sitYEpdDwwg1CO_0
 - **Engine Repos**: https://github.com/EeroEternal/zstep · https://github.com/EeroEternal/XEngine
