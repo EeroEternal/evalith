@@ -50,6 +50,6 @@ serve_args:
   - "4096"
   - --gpu-memory-utilization
   - "0.90"
-  - --enable-prefix-caching
+  - --no-enable-prefix-caching
   - --ready-timeout-secs
   - "1800"

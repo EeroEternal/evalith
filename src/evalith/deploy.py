@@ -193,6 +193,9 @@ def build_docker_run_cmd(
     ]
     if profile.docker_gpus:
         cmd.extend(["--gpus", f"device={gpu_csv}"])
+    # Never set both ROCR_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES to the same physical
+    # indices: on DTK/ROCm, ROCR filters and renumbers to 0..N-1 first, causing HIP to
+    # double-filter non-zero indices (e.g. 4,5,6,7 -> 0 visible devices).
     cmd.extend(
         [
             "-e",
@@ -201,8 +204,6 @@ def build_docker_run_cmd(
             f"NVIDIA_VISIBLE_DEVICES={gpu_csv}",
             "-e",
             f"HIP_VISIBLE_DEVICES={gpu_csv}",
-            "-e",
-            f"ROCR_VISIBLE_DEVICES={gpu_csv}",
             "-e",
             f"HGGC_VISIBLE_DEVICES={gpu_csv}",
             "-e",

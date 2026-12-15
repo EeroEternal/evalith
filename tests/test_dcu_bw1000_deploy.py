@@ -46,7 +46,7 @@ def test_build_docker_run_cmd_emits_dcu_env_and_extra_mounts() -> None:
         overlay_rel_paths=[],
     )
     assert "HIP_VISIBLE_DEVICES=4,5,6,7" in cmd
-    assert "ROCR_VISIBLE_DEVICES=4,5,6,7" in cmd
+    assert not any(tok.startswith("ROCR_VISIBLE_DEVICES=") for tok in cmd)
     assert "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False" in cmd
     assert "--gpus" not in cmd
     assert "/opt/hyhal:/opt/hyhal:ro" in cmd
@@ -67,3 +67,5 @@ def test_dcu_bw1000_templates_validate() -> None:
         assert "/opt/hyhal:/opt/hyhal:ro" in spec.extra_mounts
         assert spec.env["ZSTEP_BACKEND"] == "dcu"
         assert spec.env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:False"
+        assert "--no-enable-prefix-caching" in spec.serve_args
+        assert "--enable-prefix-caching" not in spec.serve_args
