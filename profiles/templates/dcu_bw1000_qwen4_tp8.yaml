@@ -1,0 +1,55 @@
+# Copy to profiles/local/ and fill in your local DTK 26.10 image tag and model host path.
+# Never commit private host IPs, credentials, or internal registry URLs.
+profile_id: dcu_bw1000_qwen4_tp8
+engine: zstep
+hardware: hygon-dcu-bw1000
+model: Qwen/Qwen4-35B-A3B
+tp_size: 8
+total_host_gpus: 8
+allowed_gpu_ids: [0, 1, 2, 3, 4, 5, 6, 7]
+docker_image: zstep-dcu-bw1000:dtk2610-py3.12
+docker_gpus: false
+model_host_dir: /path/to/Qwen4-35B-A3B
+model_container_dir: /model
+container_repo_root: /opt/zstep
+serve_port: 18192
+ready_timeout_s: 900
+shm_size: 64g
+extra_mounts:
+  - /opt/hyhal:/opt/hyhal:ro
+env:
+  ZSTEP_BACKEND: dcu
+  ZSTEP_DCU_GFX_ARCH: gfx936
+  ZSTEP_DCU_ENABLE_HIP_GRAPH: "1"
+  PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+  HSA_ENABLE_SDMA: "0"
+serve_args:
+  - zstep
+  - serve
+  - --host
+  - 0.0.0.0
+  - --port
+  - "18192"
+  - --model-dir
+  - /model
+  - --served-model-name
+  - Qwen/Qwen4-35B-A3B
+  - --world-size
+  - "8"
+  - --python
+  - /usr/bin/python3
+  - --worker-root
+  - /opt/zstep/worker
+  - --max-model-len
+  - "32768"
+  - --max-seqs
+  - "64"
+  - --max-step-tokens
+  - "16384"
+  - --max-prefill-chunk
+  - "4096"
+  - --gpu-memory-utilization
+  - "0.90"
+  - --enable-prefix-caching
+  - --ready-timeout-secs
+  - "1800"

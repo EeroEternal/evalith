@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import yaml
+
+from evalith.deploy import build_docker_run_cmd, parse_occupied_gpu_ids
+from evalith.schema import DeployProfileSpec
+
+
+def test_parse_occupied_gpu_ids_includes_hip_and_rocr_visible_devices() -> None:
+    env_dump = "\n".join(
+        [
+            "PATH=/usr/local/bin:/usr/bin",
+            "HIP_VISIBLE_DEVICES=0,1",
+            "ROCR_VISIBLE_DEVICES=2,3",
+            "CUDA_VISIBLE_DEVICES=none",
+        ]
+    )
+    assert parse_occupied_gpu_ids(env_dump) == {0, 1, 2, 3}
+
+
+def test_build_docker_run_cmd_emits_dcu_env_and_extra_mounts() -> None:
+    profile = DeployProfileSpec(
+        profile_id="dcu_bw1000_test",
+        engine="zstep",
+        hardware="hygon-dcu-bw1000",
+        model="Qwen/Qwen4-35B-A3B",
+        tp_size=4,
+        total_host_gpus=8,
+        docker_image="zstep-dcu-bw1000:dtk2610-py3.12",
+        docker_gpus=False,
+        model_host_dir="/path/to/model",
+        extra_mounts=["/opt/hyhal:/opt/hyhal:ro"],
+        env={
+            "ZSTEP_BACKEND": "dcu",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False",
+        },
+    )
+    cmd = build_docker_run_cmd(
+        profile,
+        container_name="evalith-dcu-test",
+        gpu_ids=[4, 5, 6, 7],
+        remote_overlay_dir="/tmp/ov",
+        remote_cache_dir="/tmp/cache",
+        overlay_rel_paths=[],
+    )
+    assert "HIP_VISIBLE_DEVICES=4,5,6,7" in cmd
+    assert "ROCR_VISIBLE_DEVICES=4,5,6,7" in cmd
+    assert "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False" in cmd
+    assert "--gpus" not in cmd
+    assert "/opt/hyhal:/opt/hyhal:ro" in cmd
+
+
+def test_dcu_bw1000_templates_validate() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    for name, expected_tp in (
+        ("dcu_bw1000_qwen4_tp8.yaml", 8),
+        ("dcu_bw1000_qwen4_tp4.yaml", 4),
+    ):
+        path = repo_root / "profiles" / "templates" / name
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        spec = DeployProfileSpec.model_validate(raw)
+        assert spec.hardware == "hygon-dcu-bw1000"
+        assert spec.tp_size == expected_tp
+        assert spec.docker_gpus is False
+        assert "/opt/hyhal:/opt/hyhal:ro" in spec.extra_mounts
+        assert spec.env["ZSTEP_BACKEND"] == "dcu"
+        assert spec.env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:False"

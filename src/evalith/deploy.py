@@ -34,6 +34,8 @@ def parse_occupied_gpu_ids(env_lines: str) -> set[int]:
         for prefix in (
             "CUDA_VISIBLE_DEVICES=",
             "NVIDIA_VISIBLE_DEVICES=",
+            "HIP_VISIBLE_DEVICES=",
+            "ROCR_VISIBLE_DEVICES=",
             "HGGC_VISIBLE_DEVICES=",
             "ASCEND_RT_VISIBLE_DEVICES=",
         ):
@@ -197,6 +199,10 @@ def build_docker_run_cmd(
             f"CUDA_VISIBLE_DEVICES={gpu_csv}",
             "-e",
             f"NVIDIA_VISIBLE_DEVICES={gpu_csv}",
+            "-e",
+            f"HIP_VISIBLE_DEVICES={gpu_csv}",
+            "-e",
+            f"ROCR_VISIBLE_DEVICES={gpu_csv}",
             "-e",
             f"HGGC_VISIBLE_DEVICES={gpu_csv}",
             "-e",
