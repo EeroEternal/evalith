@@ -25,18 +25,22 @@ from evalith.endurance import (
     builtin_endurance_profile,
     check_endurance_headroom,
     compute_report_content_sha256,
+    compute_report_integrity_sha256,
     endurance_report_to_receipt,
     list_builtin_endurance_profiles,
     run_endurance_benchmark,
     save_endurance_report,
 )
 from evalith.endurance_compare import (
+    EnduranceCertificationReceiptV1,
     EnduranceComparisonPolicy,
     PairedEnduranceRun,
-    build_endurance_certification_receipt,
+    certify_endurance_runs,
     compare_clean_start_vs_preloaded,
     compare_endurance_runs,
+    compute_policy_sha256,
     render_endurance_comparison_markdown,
+    verify_endurance_certification_receipt,
 )
 from evalith.privacy import find_privacy_violations
 from evalith.schema import EngineFingerprint, GateSuiteResult, VerdictStatus
@@ -635,6 +639,23 @@ def test_gpu_memory_budget_violation_fails_resource_gate(pass_canonical_gates):
 # =============================================================================
 
 
+def _reseal(rep: EnduranceReportV1) -> EnduranceReportV1:
+    rep = rep.model_copy(
+        update={
+            "manifest": rep.manifest.model_copy(
+                update={"content_sha256": compute_report_content_sha256(rep)}
+            )
+        }
+    )
+    return rep.model_copy(
+        update={
+            "manifest": rep.manifest.model_copy(
+                update={"integrity_sha256": compute_report_integrity_sha256(rep)}
+            )
+        }
+    )
+
+
 def _make_run(
     pass_canonical_gates,
     *,
@@ -695,15 +716,8 @@ def _make_run(
             pm.slo_goodput_tasks_per_hour = round(
                 pm.successful_tasks_per_hour * pm.slo_goodput_ratio, 2
             )
-    # Recompute content_sha256 after normalizing deterministic test timings.
-    report = report.model_copy(
-        update={
-            "manifest": report.manifest.model_copy(
-                update={"content_sha256": compute_report_content_sha256(report)}
-            )
-        }
-    )
-    return report
+    # Recompute content_sha256 & integrity_sha256 after normalizing deterministic test timings.
+    return _reseal(report)
 
 
 def test_comparison_catches_faster_cold_ttft_with_worse_warm_tails(pass_canonical_gates):
@@ -1285,16 +1299,7 @@ def test_window_drift_regression_is_rejected(pass_canonical_gates):
     for rep in (cand1, cand2):
         rep.series["tool_use"].window_drift.window_count = 3
         rep.series["tool_use"].window_drift.warm_ttft_p95_drift_pct = 22.0
-    inc1, inc2, cand1, cand2 = [
-        r.model_copy(
-            update={
-                "manifest": r.manifest.model_copy(
-                    update={"content_sha256": compute_report_content_sha256(r)}
-                )
-            }
-        )
-        for r in (inc1, inc2, cand1, cand2)
-    ]
+    inc1, inc2, cand1, cand2 = [_reseal(r) for r in (inc1, inc2, cand1, cand2)]
 
     verdict = compare_endurance_runs(
         [
@@ -1399,27 +1404,31 @@ def test_p0_2_duplicate_and_renamed_ab_ba_reports_are_inconclusive(pass_canonica
     assert any("duplicate_report_content" in i for i in sv.compatibility_issues)
 
     # 2) Mutating ONLY run_id & timestamps on cloned reports STILL caught by content_sha256!
-    cand_clone = cand.model_copy(
-        update={
-            "manifest": cand.manifest.model_copy(
-                update={
-                    "run_id": "forged-cand-run-2",
-                    "started_epoch_s": cand.manifest.finished_epoch_s + 10.0,
-                    "finished_epoch_s": cand.manifest.finished_epoch_s + 20.0,
-                }
-            )
-        }
+    cand_clone = _reseal(
+        cand.model_copy(
+            update={
+                "manifest": cand.manifest.model_copy(
+                    update={
+                        "run_id": "forged-cand-run-2",
+                        "started_epoch_s": cand.manifest.finished_epoch_s + 10.0,
+                        "finished_epoch_s": cand.manifest.finished_epoch_s + 20.0,
+                    }
+                )
+            }
+        )
     )
-    inc_clone = inc.model_copy(
-        update={
-            "manifest": inc.manifest.model_copy(
-                update={
-                    "run_id": "forged-inc-run-2",
-                    "started_epoch_s": cand.manifest.finished_epoch_s + 30.0,
-                    "finished_epoch_s": cand.manifest.finished_epoch_s + 40.0,
-                }
-            )
-        }
+    inc_clone = _reseal(
+        inc.model_copy(
+            update={
+                "manifest": inc.manifest.model_copy(
+                    update={
+                        "run_id": "forged-inc-run-2",
+                        "started_epoch_s": cand.manifest.finished_epoch_s + 30.0,
+                        "finished_epoch_s": cand.manifest.finished_epoch_s + 40.0,
+                    }
+                )
+            }
+        )
     )
     v_cloned = compare_endurance_runs(
         [
@@ -1561,13 +1570,7 @@ def test_p1_1_gpu_budget_with_missing_telemetry_blocks_certification_and_returns
         ser.overall_task_completion_s = ser.overall_task_completion_s.model_copy(
             update={"p50": warm_ms / 1000.0, "p95": warm_ms / 1000.0, "p99": warm_ms / 1000.0}
         )
-        return rep.model_copy(
-            update={
-                "manifest": rep.manifest.model_copy(
-                    update={"content_sha256": compute_report_content_sha256(rep)}
-                )
-            }
-        )
+        return _reseal(rep)
 
     inc_ab = _run_missing_gpu(cold_ms=300.0, warm_ms=80.0, version="inc", seed=42)
     cand_ab = _run_missing_gpu(cold_ms=295.0, warm_ms=50.0, version="cand", seed=42)
@@ -1716,15 +1719,15 @@ def test_measurement_without_incumbent_evolith(pass_canonical_gates, tmp_path: P
         PairedEnduranceRun(order="AB", candidate=cand_ab, incumbent=inc_ab),
         PairedEnduranceRun(order="BA", candidate=cand_ba, incumbent=inc_ba),
     ]
-    verdict = compare_endurance_runs(
+    cert = certify_endurance_runs(
         pairs, policy=EnduranceComparisonPolicy(min_warm_samples_per_run=5)
     )
-    cert = build_endurance_certification_receipt(pairs, verdict)
     assert cert.receipt_kind == "certification"
     assert cert.certification_eligible is True
     assert cert.status == VerdictStatus.ACCEPTED
     assert len(cert.ab_ba_evidence) == 2
     assert len(cert.policy_sha256) == 64
+    assert len(cert.certification_sha256) == 64
 
 
 def test_endurance_max_cycles_before_duration(pass_canonical_gates):
@@ -1962,13 +1965,7 @@ def test_fixed_duration_different_cycle_counts(pass_canonical_gates, monkeypatch
         ser.overall_task_completion_s = ser.overall_task_completion_s.model_copy(
             update={"p50": warm_ms / 1000.0, "p95": warm_ms / 1000.0, "p99": warm_ms / 1000.0}
         )
-        return rep.model_copy(
-            update={
-                "manifest": rep.manifest.model_copy(
-                    update={"content_sha256": compute_report_content_sha256(rep)}
-                )
-            }
-        )
+        return _reseal(rep)
 
     inc_ab = _run_fixed_dur(step_s=0.10, version="inc", warm_ms=80.0, seed=42)
     cand_ab = _run_fixed_dur(step_s=0.04, version="cand", warm_ms=55.0, seed=42)
@@ -2033,13 +2030,7 @@ def test_partial_gpu_telemetry_coverage(pass_canonical_gates):
         ser.overall_task_completion_s = ser.overall_task_completion_s.model_copy(
             update={"p50": warm_ms / 1000.0, "p95": warm_ms / 1000.0, "p99": warm_ms / 1000.0}
         )
-        return rep.model_copy(
-            update={
-                "manifest": rep.manifest.model_copy(
-                    update={"content_sha256": compute_report_content_sha256(rep)}
-                )
-            }
-        )
+        return _reseal(rep)
 
     inc_ab = _run_gpu(cold_ms=300.0, warm_ms=80.0, version="inc", seed=42, tel_mode="pressure")
     cand_ab = _run_gpu(cold_ms=295.0, warm_ms=55.0, version="cand", seed=42, tel_mode="partial_gpu")
@@ -2064,4 +2055,239 @@ def test_partial_gpu_telemetry_coverage(pass_canonical_gates):
     )
 
 
+# =============================================================================
+# 7. Round-3 End-to-End Certification Chain Regression Tests
+# =============================================================================
 
+
+def test_empty_evidence_cannot_certify_and_verdict_must_match_evidence(pass_canonical_gates):
+    """P0-2: Unbacked ACCEPTED certification receipts are structurally unrepresentable."""
+    pol = EnduranceComparisonPolicy(min_warm_samples_per_run=5)
+    empty_cert = certify_endurance_runs([], policy=pol)
+    assert empty_cert.status == VerdictStatus.INCONCLUSIVE
+    assert empty_cert.certification_eligible is False
+
+    inc_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc", seed=42
+    )
+    cand_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=55.0, version="cand", seed=42
+    )
+    cand_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=55.0, version="cand", seed=43
+    )
+    inc_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc", seed=43
+    )
+    valid_verdict = compare_endurance_runs(
+        [
+            PairedEnduranceRun(order="AB", candidate=cand_ab, incumbent=inc_ab),
+            PairedEnduranceRun(order="BA", candidate=cand_ba, incumbent=inc_ba),
+        ],
+        policy=pol,
+    )
+    assert valid_verdict.status == VerdictStatus.ACCEPTED
+
+    # Forging an ACCEPTED certification receipt with empty ab_ba_evidence MUST fail validation!
+    with pytest.raises(ValueError, match="paired evidence"):
+        EnduranceCertificationReceiptV1(
+            status=VerdictStatus.ACCEPTED,
+            certification_eligible=True,
+            policy_sha256=compute_policy_sha256(pol),
+            candidate_fingerprint=cand_ab.manifest.fingerprint,
+            incumbent_fingerprint=inc_ab.manifest.fingerprint,
+            ab_ba_evidence=[],
+            verdict=valid_verdict,
+        )
+
+    # Mismatched status vs verdict.status MUST fail validation!
+    with pytest.raises(ValueError, match="certification status"):
+        EnduranceCertificationReceiptV1(
+            status=VerdictStatus.REJECTED,
+            certification_eligible=False,
+            policy_sha256=compute_policy_sha256(pol),
+            verdict=valid_verdict,
+        )
+
+
+def test_evolith_loads_endurance_certification_and_blocks_single_measurement_pair(
+    pass_canonical_gates,
+    tmp_path: Path,
+):
+    """P0-1: Evolith consumes certification receipts, blocks measurement pairs & wrong incumbent."""
+    pol = EnduranceComparisonPolicy(min_warm_samples_per_run=5)
+    inc_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc-v1", seed=42
+    )
+    cand_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=55.0, version="cand-v2", seed=42
+    )
+    cand_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=55.0, version="cand-v2", seed=43
+    )
+    inc_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc-v1", seed=43
+    )
+    pairs = [
+        PairedEnduranceRun(order="AB", candidate=cand_ab, incumbent=inc_ab),
+        PairedEnduranceRun(order="BA", candidate=cand_ba, incumbent=inc_ba),
+    ]
+    cert = certify_endurance_runs(pairs, policy=pol)
+    assert cert.status == VerdictStatus.ACCEPTED
+
+    # Recompute verification from archived reports
+    ok_arch, errs_arch = verify_endurance_certification_receipt(
+        cert, pairs=pairs, expected_incumbent_version="inc-v1"
+    )
+    assert ok_arch is True and errs_arch == []
+
+    # Unapproved incumbent MUST fail verification
+    ok_bad_inc, errs_bad_inc = verify_endurance_certification_receipt(
+        cert, expected_incumbent_version="inc-v999"
+    )
+    assert ok_bad_inc is False
+    assert any("unapproved incumbent" in e for e in errs_bad_inc)
+
+    evolith_src = Path(__file__).resolve().parents[2] / "evolith" / "src"
+    if evolith_src.is_dir():
+        import sys
+
+        if str(evolith_src) not in sys.path:
+            sys.path.insert(0, str(evolith_src))
+        from evolith.core.evalith_receipt import (
+            EvalithVerdictStatus,
+            adjudicate_endurance_certification,
+            adjudicate_evalith_receipt,
+            load_endurance_certification_receipt,
+            load_evalith_receipt,
+        )
+
+        # Single pair of measurement receipts MUST NOT promote directly in Evolith!
+        inc_rec_p = tmp_path / "inc_meas.json"
+        cand_rec_p = tmp_path / "cand_meas.json"
+        save_receipt(endurance_report_to_receipt(inc_ab), inc_rec_p)
+        save_receipt(endurance_report_to_receipt(cand_ab), cand_rec_p)
+        v_meas_pair = adjudicate_evalith_receipt(
+            load_evalith_receipt(cand_rec_p),
+            incumbent=load_evalith_receipt(inc_rec_p),
+        )
+        assert v_meas_pair.status == EvalithVerdictStatus.INCONCLUSIVE
+
+        # Full endurance certification receipt loads & adjudicates ACCEPTED for approved incumbent
+        cert_p = tmp_path / "cert.endurance.json"
+        cert_p.write_text(cert.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        loaded_cert = load_endurance_certification_receipt(cert_p, enforce_privacy=True)
+        v_ok = adjudicate_endurance_certification(
+            loaded_cert, approved_incumbent_version="inc-v1"
+        )
+        assert v_ok.status == EvalithVerdictStatus.ACCEPTED
+
+        # Unapproved incumbent MUST be REJECTED by Evolith!
+        v_unapproved = adjudicate_endurance_certification(
+            loaded_cert, approved_incumbent_version="inc-other"
+        )
+        assert v_unapproved.status == EvalithVerdictStatus.REJECTED
+
+
+def test_incumbent_partial_gpu_telemetry_returns_inconclusive(pass_canonical_gates):
+    """P1-1: Symmetrical GPU telemetry coverage blocks cert when incumbent misses telemetry."""
+
+    def _run_gpu(
+        *, cold_ms: float, warm_ms: float, version: str, seed: int, tel_mode: str
+    ) -> EnduranceReportV1:
+        plan = _smoke_plan(
+            diagnostic_only=False, seed=seed, budgets=EnduranceBudgets(max_gpu_memory_mb=32000.0)
+        )
+        rep = run_endurance_benchmark(
+            EnduranceFixtureClient(cold_ttft_ms=cold_ms, warm_ttft_ms=warm_ms),
+            plan,
+            fingerprint=_fp(version=version),
+            telemetry=ScriptedTelemetryAdapter(mode=tel_mode),
+        )
+        ser = rep.series["tool_use"]
+        sim_wall = max(0.1, sum(t.wall_s for t in ser.traces if not t.is_cold_control))
+        ser.wall_s = ser.measured_wall_s = round(sim_wall, 3)
+        ser.successful_tasks_per_hour = round(
+            3600.0 * ser.sample_counts.completed_tasks / sim_wall, 2
+        )
+        ser.slo_goodput_tasks_per_hour = round(
+            ser.successful_tasks_per_hour * ser.slo_goodput_ratio, 2
+        )
+        ser.overall_task_completion_s = ser.overall_task_completion_s.model_copy(
+            update={"p50": warm_ms / 1000.0, "p95": warm_ms / 1000.0, "p99": warm_ms / 1000.0}
+        )
+        return _reseal(rep)
+
+    # Candidate has FULL compliant GPU telemetry; Incumbent has PARTIAL GPU telemetry!
+    inc_ab = _run_gpu(cold_ms=300.0, warm_ms=80.0, version="inc", seed=42, tel_mode="partial_gpu")
+    cand_ab = _run_gpu(cold_ms=295.0, warm_ms=55.0, version="cand", seed=42, tel_mode="pressure")
+    cand_ba = _run_gpu(cold_ms=295.0, warm_ms=55.0, version="cand", seed=43, tel_mode="pressure")
+    inc_ba = _run_gpu(cold_ms=300.0, warm_ms=80.0, version="inc", seed=43, tel_mode="partial_gpu")
+
+    verdict = compare_endurance_runs(
+        [
+            PairedEnduranceRun(order="AB", candidate=cand_ab, incumbent=inc_ab),
+            PairedEnduranceRun(order="BA", candidate=cand_ba, incumbent=inc_ba),
+        ],
+        policy=EnduranceComparisonPolicy(min_warm_samples_per_run=5),
+    )
+    assert verdict.status == VerdictStatus.INCONCLUSIVE
+
+
+def test_interpair_execution_overlap_returns_inconclusive(pass_canonical_gates):
+    """P1-2: Pair AB and Pair BA overlapping across pairs MUST return INCONCLUSIVE."""
+    inc_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc", seed=42
+    )
+    cand_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=55.0, version="cand", seed=42
+    )
+    cand_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=55.0, version="cand", seed=43
+    )
+    inc_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc", seed=43
+    )
+
+    def _ts(rep: EnduranceReportV1, start: float, end: float) -> EnduranceReportV1:
+        return _reseal(
+            rep.model_copy(
+                update={
+                    "manifest": rep.manifest.model_copy(
+                        update={"started_epoch_s": start, "finished_epoch_s": end}
+                    )
+                }
+            )
+        )
+
+    # Pair AB: A1=[1,2], B1=[3,4] (valid internally)
+    # Pair BA: B2=[1.5,2.5], A2=[3.5,4.5] (valid internally, but overlaps Pair AB!)
+    verdict = compare_endurance_runs(
+        [
+            PairedEnduranceRun(
+                order="AB", candidate=_ts(cand_ab, 3.0, 4.0), incumbent=_ts(inc_ab, 1.0, 2.0)
+            ),
+            PairedEnduranceRun(
+                order="BA", candidate=_ts(cand_ba, 1.5, 2.5), incumbent=_ts(inc_ba, 3.5, 4.5)
+            ),
+        ],
+        policy=EnduranceComparisonPolicy(min_warm_samples_per_run=5),
+    )
+    assert verdict.status == VerdictStatus.INCONCLUSIVE
+    assert any(
+        "interpair_execution_overlap" in i
+        for i in verdict.series_verdicts["tool_use"].compatibility_issues
+    )
+
+
+def test_sample_counts_change_content_digest(pass_canonical_gates):
+    """P1-3: Mutating sample_counts.warm_requests MUST change content_sha256."""
+    rep = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=60.0, version="cand", seed=42
+    )
+    orig_digest = compute_report_content_sha256(rep)
+    assert rep.manifest.content_sha256 == orig_digest
+
+    rep.series["tool_use"].sample_counts.warm_requests = 1
+    new_digest = compute_report_content_sha256(rep)
+    assert new_digest != orig_digest

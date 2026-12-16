@@ -18,13 +18,14 @@ import statistics
 from datetime import UTC, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from evalith.endurance import (
     PHASE_ORDER,
     EnduranceReportV1,
     SeriesEnduranceResult,
     compute_report_content_sha256,
+    compute_report_integrity_sha256,
 )
 from evalith.privacy import sanitize_text
 from evalith.schema import EVALITH_VERSION, EngineFingerprint, VerdictStatus
@@ -58,6 +59,7 @@ class EnduranceComparisonPolicy(BaseModel):
     require_matched_budgets: bool = True
     require_matched_cache_state: bool = True
     verify_execution_order: bool = True
+    require_serial_global_schedule: bool = True
     require_exercised_pressure: bool = False
     allow_diagnostic_certification: Literal[False] = False
 
@@ -135,14 +137,37 @@ class PairedEvidenceSummary(BaseModel):
     order: Literal["AB", "BA"]
     candidate_run_id: str
     candidate_content_sha256: str
+    candidate_integrity_sha256: str = ""
+    candidate_started_epoch_s: float = 0.0
+    candidate_finished_epoch_s: float = 0.0
     incumbent_run_id: str
     incumbent_content_sha256: str
+    incumbent_integrity_sha256: str = ""
+    incumbent_started_epoch_s: float = 0.0
+    incumbent_finished_epoch_s: float = 0.0
     workload_id: str
     schedule_sha256: str
 
 
+def compute_policy_sha256(policy: EnduranceComparisonPolicy) -> str:
+    """Canonical SHA-256 of an EnduranceComparisonPolicy."""
+    raw = json.dumps(
+        policy.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
+    ).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def compute_certification_sha256(cert: EnduranceCertificationReceiptV1) -> str:
+    """Canonical SHA-256 of the complete certification evidence & verdict payload."""
+    data = cert.model_dump(mode="json")
+    data.pop("certification_sha256", None)
+    data.pop("created_at_utc", None)
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
 class EnduranceCertificationReceiptV1(BaseModel):
-    """Auditable comparative certification receipt required for formal promotion."""
+    """Auditable comparative certification receipt bound strictly to AB/BA pair evidence."""
 
     schema_version: Literal["evalith.endurance_certification.v1"] = (
         "evalith.endurance_certification.v1"
@@ -155,28 +180,92 @@ class EnduranceCertificationReceiptV1(BaseModel):
     status: VerdictStatus
     certification_eligible: bool
     policy_sha256: str
+    certification_sha256: str = ""
     candidate_fingerprint: EngineFingerprint | None = None
     incumbent_fingerprint: EngineFingerprint | None = None
     ab_ba_evidence: list[PairedEvidenceSummary] = Field(default_factory=list)
     verdict: EnduranceComparisonVerdictV1
 
+    @model_validator(mode="after")
+    def _enforce_evidence_binding(self) -> EnduranceCertificationReceiptV1:
+        expected_pol = compute_policy_sha256(self.verdict.policy)
+        if self.policy_sha256 != expected_pol:
+            raise ValueError(
+                f"policy_sha256 mismatch ({self.policy_sha256} != {expected_pol})"
+            )
+        if self.status != self.verdict.status:
+            raise ValueError(
+                f"certification status ({self.status.value}) != verdict.status "
+                f"({self.verdict.status.value})"
+            )
+        if self.certification_eligible and self.status != VerdictStatus.ACCEPTED:
+            raise ValueError("certification_eligible=True requires status=ACCEPTED")
+        if self.certification_sha256:
+            expected_cert = compute_certification_sha256(self)
+            if self.certification_sha256 != expected_cert:
+                raise ValueError("certification_sha256 does not match certification payload")
+        if self.status == VerdictStatus.ACCEPTED or self.certification_eligible:
+            if self.candidate_fingerprint is None or self.incumbent_fingerprint is None:
+                raise ValueError(
+                    "ACCEPTED certification receipt requires candidate and incumbent fingerprints"
+                )
+            if len(self.ab_ba_evidence) < self.verdict.policy.min_ab_ba_pairs:
+                raise ValueError(
+                    f"ACCEPTED certification receipt requires >= "
+                    f"{self.verdict.policy.min_ab_ba_pairs} paired evidence entries "
+                    f"(got {len(self.ab_ba_evidence)})"
+                )
+            if self.verdict.policy.require_ab_ba_order:
+                orders = [e.order for e in self.ab_ba_evidence]
+                if orders.count("AB") == 0 or orders.count("AB") != orders.count("BA"):
+                    raise ValueError(
+                        f"ACCEPTED certification receipt requires balanced AB/BA evidence "
+                        f"(got {orders})"
+                    )
+            run_ids = [
+                rid
+                for e in self.ab_ba_evidence
+                for rid in (e.candidate_run_id, e.incumbent_run_id)
+            ]
+            if len(set(run_ids)) != len(run_ids):
+                raise ValueError("ACCEPTED certification receipt contains duplicate run_ids")
+            digests = [
+                d
+                for e in self.ab_ba_evidence
+                for d in (e.candidate_content_sha256, e.incumbent_content_sha256)
+            ]
+            if len(set(digests)) != len(digests):
+                raise ValueError(
+                    "ACCEPTED certification receipt contains duplicate report content digests"
+                )
+        return self
 
-def build_endurance_certification_receipt(
+
+def certify_endurance_runs(
     pairs: list[PairedEnduranceRun],
-    verdict: EnduranceComparisonVerdictV1,
+    *,
+    policy: EnduranceComparisonPolicy | None = None,
 ) -> EnduranceCertificationReceiptV1:
-    """Build a sanitized, auditable comparative certification receipt from AB/BA pairs."""
-    policy_raw = json.dumps(
-        verdict.policy.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
-    ).encode()
-    policy_sha = hashlib.sha256(policy_raw).hexdigest()
+    """Adjudicate AB/BA pairs and emit an evidence-bound EnduranceCertificationReceiptV1.
+
+    Recomputes the comparison verdict internally from ``pairs`` and ``policy`` so a caller can
+    never detach an ACCEPTED verdict from missing, forged, or mismatched evidence.
+    """
+    verdict = compare_endurance_runs(pairs, policy=policy)
+    policy_sha = compute_policy_sha256(verdict.policy)
     evidence = [
         PairedEvidenceSummary(
             order=p.order,
             candidate_run_id=p.candidate.manifest.run_id,
             candidate_content_sha256=compute_report_content_sha256(p.candidate),
+            candidate_integrity_sha256=compute_report_integrity_sha256(p.candidate),
+            candidate_started_epoch_s=p.candidate.manifest.started_epoch_s,
+            candidate_finished_epoch_s=p.candidate.manifest.finished_epoch_s,
             incumbent_run_id=p.incumbent.manifest.run_id,
             incumbent_content_sha256=compute_report_content_sha256(p.incumbent),
+            incumbent_integrity_sha256=compute_report_integrity_sha256(p.incumbent),
+            incumbent_started_epoch_s=p.incumbent.manifest.started_epoch_s,
+            incumbent_finished_epoch_s=p.incumbent.manifest.finished_epoch_s,
             workload_id=p.candidate.manifest.workload_id,
             schedule_sha256=p.candidate.manifest.schedule_sha256,
         )
@@ -191,8 +280,58 @@ def build_endurance_certification_receipt(
         ab_ba_evidence=evidence,
         verdict=verdict,
     )
+    cert_sha = compute_certification_sha256(cert)
+    cert = cert.model_copy(update={"certification_sha256": cert_sha})
     cleaned = sanitize_text(cert.model_dump_json())
     return EnduranceCertificationReceiptV1.model_validate_json(cleaned)
+
+
+def verify_endurance_certification_receipt(
+    cert: EnduranceCertificationReceiptV1,
+    *,
+    pairs: list[PairedEnduranceRun] | None = None,
+    expected_incumbent_version: str | None = None,
+    expected_policy_sha256: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify an EnduranceCertificationReceiptV1 and optionally recompute from archived reports."""
+    errors: list[str] = []
+    if compute_policy_sha256(cert.verdict.policy) != cert.policy_sha256:
+        errors.append("policy_sha256 mismatch")
+    if expected_policy_sha256 and cert.policy_sha256 != expected_policy_sha256:
+        errors.append(
+            f"policy_sha256 {cert.policy_sha256} != expected {expected_policy_sha256}"
+        )
+    if not cert.certification_sha256:
+        errors.append("missing certification_sha256")
+    elif compute_certification_sha256(cert) != cert.certification_sha256:
+        errors.append("certification_sha256 mismatch")
+    if expected_incumbent_version is not None:
+        if (
+            cert.incumbent_fingerprint is None
+            or cert.incumbent_fingerprint.version != expected_incumbent_version
+        ):
+            got = cert.incumbent_fingerprint.version if cert.incumbent_fingerprint else None
+            errors.append(
+                f"unapproved incumbent version {got!r} != expected {expected_incumbent_version!r}"
+            )
+    if pairs is not None:
+        recomputed = certify_endurance_runs(pairs, policy=cert.verdict.policy)
+        if recomputed.status != cert.status:
+            errors.append(
+                f"recomputed status {recomputed.status.value} != archived {cert.status.value}"
+            )
+        if len(recomputed.ab_ba_evidence) != len(cert.ab_ba_evidence):
+            errors.append("archived pair count mismatch")
+        else:
+            for idx, (rec_e, arch_e) in enumerate(
+                zip(recomputed.ab_ba_evidence, cert.ab_ba_evidence, strict=True)
+            ):
+                if (
+                    rec_e.candidate_content_sha256 != arch_e.candidate_content_sha256
+                    or rec_e.incumbent_content_sha256 != arch_e.incumbent_content_sha256
+                ):
+                    errors.append(f"pair[{idx}] archived report digest mismatch")
+    return len(errors) == 0, errors
 
 
 class CacheStateComparisonResult(BaseModel):
@@ -330,6 +469,7 @@ def _compare_single_series(
     seen_content_digests: dict[str, str] = {}
     cand_identities: set[tuple[str, str]] = set()
     inc_identities: set[tuple[str, str]] = set()
+    all_intervals: list[tuple[float, float, str]] = []
 
     for idx, pair in enumerate(pairs):
         if (
@@ -340,8 +480,8 @@ def _compare_single_series(
         ):
             diagnostic_blocked = True
 
-        # P0-2: Enforce unique run_id, unique recomputed content digest, and consistent version
-        # identity across all paired runs so cloned or run_id-renamed reports cannot forge AB/BA.
+        # P0-2: Enforce unique run_id, unique recomputed content digest, integrity digest,
+        # and consistent version identity across all paired runs.
         for role, rep in (("candidate", pair.candidate), ("incumbent", pair.incumbent)):
             label = f"pair[{idx}].{role}"
             rid = rep.manifest.run_id
@@ -359,6 +499,13 @@ def _compare_single_series(
                     f"tampered_content_digest: {label} manifest content_sha256 does not match "
                     "recomputed report digest"
                 )
+            if rep.manifest.integrity_sha256:
+                integ = compute_report_integrity_sha256(rep)
+                if rep.manifest.integrity_sha256 != integ:
+                    compat_issues.append(
+                        f"tampered_integrity_digest: {label} manifest integrity_sha256 does not "
+                        "match recomputed report integrity digest"
+                    )
             if digest in seen_content_digests:
                 compat_issues.append(
                     f"duplicate_report_content: {label} matches content digest of "
@@ -366,6 +513,10 @@ def _compare_single_series(
                 )
             else:
                 seen_content_digests[digest] = label
+
+            st, en = rep.manifest.started_epoch_s, rep.manifest.finished_epoch_s
+            if 0.0 < st < en:
+                all_intervals.append((st, en, label))
 
         cand_identities.add(
             (
@@ -385,7 +536,7 @@ def _compare_single_series(
         )
 
         # Gate failures on candidate ALWAYS reject performance admission, except APC-01
-        # (missing warm cached_tokens telemetry alone -> INCONCLUSIVE).
+        # (missing warm/cold cached_tokens telemetry alone -> INCONCLUSIVE).
         if not pair.candidate.canonical_gates.passed:
             gate_failures.append(
                 f"pair[{idx}]: candidate canonical gates failed "
@@ -395,7 +546,7 @@ def _compare_single_series(
             failed_ids = list(pair.candidate.endurance_gates.failed_case_ids)
             if set(failed_ids) == {"apc_cache_telemetry"}:
                 insuff_issues.append(
-                    f"pair[{idx}]: APC-01 required mode missing warm cached_tokens telemetry"
+                    f"pair[{idx}]: APC-01 required mode missing warm/cold cached_tokens telemetry"
                 )
             else:
                 gate_failures.append(
@@ -403,6 +554,14 @@ def _compare_single_series(
                 )
         if not pair.incumbent.canonical_gates.passed or not pair.incumbent.endurance_gates.passed:
             compat_issues.append(f"pair[{idx}]: incumbent failed required correctness gates")
+        if (
+            not pair.incumbent.certification_eligible
+            and not pair.incumbent.manifest.diagnostic_only
+        ):
+            compat_issues.append(
+                f"pair[{idx}]: incumbent is not certification-eligible "
+                f"({'; '.join(pair.incumbent.certification_block_reasons) or 'ineligible'})"
+            )
 
         c_ser = pair.candidate.series.get(series_name)
         i_ser = pair.incumbent.series.get(series_name)
@@ -452,30 +611,45 @@ def _compare_single_series(
                 f"pair[{idx}]: failed task rate {fail_rate:.3f} > {policy.max_failed_task_rate:.3f}"
             )
 
-        # P1-1: GPU memory resource budget check.
-        # Configured + exceeded -> REJECTED.
-        # Configured + missing OR partial telemetry across phases -> INCONCLUSIVE!
-        mem_cap = policy.max_gpu_memory_mb or pair.candidate.plan.budgets.max_gpu_memory_mb
+        # P1-1: Symmetrical GPU memory resource budget check for candidate AND incumbent.
+        mem_cap = (
+            policy.max_gpu_memory_mb
+            or pair.candidate.plan.budgets.max_gpu_memory_mb
+            or pair.incumbent.plan.budgets.max_gpu_memory_mb
+        )
         if mem_cap is not None:
-            peak_mem, cov_phases, tot_phases = _gpu_memory_coverage(c_ser)
-            if peak_mem is not None and peak_mem > mem_cap:
+            c_peak, c_cov, c_tot = _gpu_memory_coverage(c_ser)
+            if c_peak is not None and c_peak > mem_cap:
                 gate_failures.append(
-                    f"pair[{idx}]: peak GPU memory {peak_mem:.1f} MiB "
+                    f"pair[{idx}]: candidate peak GPU memory {c_peak:.1f} MiB "
                     f"exceeds budget {mem_cap:.1f} MiB"
                 )
             elif (
-                peak_mem is None
-                or tot_phases == 0
-                or cov_phases < tot_phases
+                c_peak is None
+                or c_tot == 0
+                or c_cov < c_tot
                 or pair.candidate.resource_budget_status == "telemetry_unavailable"
             ):
                 insuff_issues.append(
-                    f"pair[{idx}]: GPU memory budget {mem_cap:.1f} MiB configured "
-                    f"but GPU memory telemetry coverage is incomplete "
-                    f"({cov_phases}/{tot_phases} phases)"
+                    f"pair[{idx}]: candidate GPU memory budget {mem_cap:.1f} MiB configured "
+                    f"but GPU memory telemetry coverage is incomplete ({c_cov}/{c_tot} phases)"
                 )
 
-        # Sample sufficiency checks
+            i_peak, i_cov, i_tot = _gpu_memory_coverage(i_ser)
+            if (
+                i_peak is None
+                or i_tot == 0
+                or i_cov < i_tot
+                or i_peak > mem_cap
+                or pair.incumbent.resource_budget_status == "telemetry_unavailable"
+            ):
+                insuff_issues.append(
+                    f"pair[{idx}]: incumbent GPU memory budget {mem_cap:.1f} MiB configured "
+                    f"but incumbent GPU memory telemetry is incomplete or non-compliant "
+                    f"({i_cov}/{i_tot} phases, peak={i_peak})"
+                )
+
+        # Symmetrical sample sufficiency checks (warm + cold for BOTH candidate and incumbent)
         if c_ser.sample_counts.warm_requests < policy.min_warm_samples_per_run:
             insuff_issues.append(
                 f"pair[{idx}]: candidate warm samples {c_ser.sample_counts.warm_requests} "
@@ -491,9 +665,24 @@ def _compare_single_series(
                 f"pair[{idx}]: candidate cold samples {c_ser.sample_counts.cold_requests} "
                 f"< min {policy.min_cold_samples_per_run}"
             )
+        if i_ser.sample_counts.cold_requests < policy.min_cold_samples_per_run:
+            insuff_issues.append(
+                f"pair[{idx}]: incumbent cold samples {i_ser.sample_counts.cold_requests} "
+                f"< min {policy.min_cold_samples_per_run}"
+            )
         if policy.require_exercised_pressure and not c_ser.pressure_evidence.pressure_observed:
             unex = ", ".join(c_ser.pressure_evidence.unexercised_paths)
             insuff_issues.append(f"pair[{idx}]: pressure unexercised ({unex})")
+
+    # P1-2: Global cross-pair non-overlapping execution check across all runs.
+    if policy.verify_execution_order and policy.require_serial_global_schedule and all_intervals:
+        ordered_intervals = sorted(all_intervals, key=lambda item: (item[0], item[1]))
+        for prev, curr in zip(ordered_intervals, ordered_intervals[1:], strict=False):
+            if curr[0] < prev[1]:
+                compat_issues.append(
+                    f"interpair_execution_overlap: {curr[2]} started at {curr[0]} "
+                    f"before {prev[2]} finished at {prev[1]}"
+                )
 
     if len(cand_identities) > 1:
         compat_issues.append(

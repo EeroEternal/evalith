@@ -691,6 +691,7 @@ class EnduranceManifest(BaseModel):
     seed: int
     schedule_sha256: str
     content_sha256: str = ""
+    integrity_sha256: str = ""
     profile_name: str
     series_mode: Literal["tool_use", "synthetic_replay", "both"]
     cache_state: Literal["clean_start", "preloaded"]
@@ -722,69 +723,48 @@ class EnduranceReportV1(BaseModel):
 
 
 def compute_report_content_sha256(report: EnduranceReportV1) -> str:
-    """Compute a complete digest of verdict-relevant report data independent of run_id/timestamps.
+    """Compute measurement_content_sha256 over the FULL serialized report via explicit denylist.
 
-    Covers budgets, gates, certification status, per-phase summaries, goodput, drift, pressure
-    evidence, telemetry, and traces so cloned or tampered reports are always detected.
+    Excludes ONLY non-deterministic execution identity & wall-clock timestamp fields so that
+    mutating ANY verdict-relevant field (including sample_counts, goodput, drift, gates,
+    budgets, pressure evidence, phases, or traces) automatically changes the digest.
     """
-    payload: dict[str, Any] = {
-        "workload_id": report.manifest.workload_id,
-        "schedule_sha256": report.manifest.schedule_sha256,
-        "fingerprint": report.manifest.fingerprint.model_dump(mode="json"),
-        "budgets": report.plan.budgets.model_dump(mode="json"),
-        "canonical_gates": report.canonical_gates.model_dump(mode="json"),
-        "endurance_gates": report.endurance_gates.model_dump(mode="json"),
-        "passed": report.passed,
-        "receipt_kind": report.receipt_kind,
-        "certification_eligible": report.certification_eligible,
-        "certification_block_reasons": report.certification_block_reasons,
-        "resource_budget_status": report.resource_budget_status,
-        "series": {},
-    }
-    for sname in sorted(report.series):
-        s = report.series[sname]
-        payload["series"][sname] = {
-            "passed": s.passed,
-            "partial_run": s.partial_run,
-            "duration_satisfied": s.duration_satisfied,
-            "measured_wall_s": s.measured_wall_s,
-            "cold_control_wall_s": s.cold_control_wall_s,
-            "cycles_completed": s.cycles_completed,
-            "workload_spec_sha256": s.workload_spec_sha256,
-            "canonical_trace_sha256": s.canonical_trace_sha256,
-            "overall_cold_ttft_ms": s.overall_cold_ttft_ms.model_dump(mode="json"),
-            "overall_warm_ttft_ms": s.overall_warm_ttft_ms.model_dump(mode="json"),
-            "overall_tpot_ms": s.overall_tpot_ms.model_dump(mode="json"),
-            "overall_task_completion_s": s.overall_task_completion_s.model_dump(mode="json"),
-            "successful_tasks_per_hour": s.successful_tasks_per_hour,
-            "slo_goodput_ratio": s.slo_goodput_ratio,
-            "slo_goodput_tasks_per_hour": s.slo_goodput_tasks_per_hour,
-            "window_drift": s.window_drift.model_dump(mode="json"),
-            "pressure_evidence": s.pressure_evidence.model_dump(mode="json"),
-            "tokens": s.tokens.model_dump(mode="json"),
-            "phases": {
-                pname: pm.model_dump(mode="json") for pname, pm in sorted(s.phases.items())
-            },
-            "traces": [
-                (
-                    t.phase,
-                    t.session_id,
-                    t.turn_index,
-                    t.prompt_sha256,
-                    t.canonical_prompt_sha256,
-                    t.prompt_tokens,
-                    t.cached_tokens,
-                    t.completion_tokens,
-                    t.ttft_ms,
-                    t.tpot_ms,
-                    t.wall_s,
-                    t.elapsed_s,
-                    t.status,
-                )
-                for t in s.traces
-            ],
-        }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    data = report.model_dump(mode="json")
+    manifest = data.get("manifest")
+    if isinstance(manifest, dict):
+        for non_det_key in (
+            "run_id",
+            "created_at_utc",
+            "started_at_utc",
+            "finished_at_utc",
+            "started_epoch_s",
+            "finished_epoch_s",
+            "content_sha256",
+            "integrity_sha256",
+        ):
+            manifest.pop(non_det_key, None)
+    series_map = data.get("series")
+    if isinstance(series_map, dict):
+        for ser in series_map.values():
+            if isinstance(ser, dict) and isinstance(ser.get("traces"), list):
+                for tr in ser["traces"]:
+                    if isinstance(tr, dict):
+                        tr.pop("request_id", None)
+            if isinstance(ser, dict) and isinstance(ser.get("telemetry_samples"), list):
+                for snap in ser["telemetry_samples"]:
+                    if isinstance(snap, dict):
+                        snap.pop("timestamp_utc", None)
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def compute_report_integrity_sha256(report: EnduranceReportV1) -> str:
+    """Compute report_integrity_sha256 over the complete report including run_id and timestamps."""
+    data = report.model_dump(mode="json")
+    manifest = data.get("manifest")
+    if isinstance(manifest, dict):
+        manifest.pop("integrity_sha256", None)
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -3114,6 +3094,10 @@ def run_endurance_benchmark(
         digest = compute_report_content_sha256(rep)
         rep = rep.model_copy(
             update={"manifest": rep.manifest.model_copy(update={"content_sha256": digest})}
+        )
+        integrity = compute_report_integrity_sha256(rep)
+        rep = rep.model_copy(
+            update={"manifest": rep.manifest.model_copy(update={"integrity_sha256": integrity})}
         )
         return sanitize_endurance_report(rep)
 

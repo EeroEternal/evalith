@@ -36,7 +36,7 @@ from evalith.endurance import (
 from evalith.endurance_compare import (
     EnduranceComparisonPolicy,
     PairedEnduranceRun,
-    build_endurance_certification_receipt,
+    certify_endurance_runs,
     compare_endurance_runs,
     render_endurance_comparison_markdown,
 )
@@ -643,14 +643,18 @@ def endurance_compare_cmd(
         max_gpu_memory_mb=max_gpu_memory_mb,
         require_exercised_pressure=require_exercised_pressure,
     )
-    verdict = compare_endurance_runs(pairs, policy=policy)
+    if cert_out is not None:
+        cert = certify_endurance_runs(pairs, policy=policy)
+        verdict = cert.verdict
+    else:
+        cert = None
+        verdict = compare_endurance_runs(pairs, policy=policy)
     md = render_endurance_comparison_markdown(verdict)
     console.print(md)
     if json_out is not None:
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(verdict.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    if cert_out is not None:
-        cert = build_endurance_certification_receipt(pairs, verdict)
+    if cert_out is not None and cert is not None:
         cert_out.parent.mkdir(parents=True, exist_ok=True)
         cert_out.write_text(cert.model_dump_json(indent=2) + "\n", encoding="utf-8")
     if markdown_out is not None:
