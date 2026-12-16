@@ -17,7 +17,12 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from evalith.endurance import PHASE_ORDER, EnduranceReportV1, SeriesEnduranceResult
+from evalith.endurance import (
+    PHASE_ORDER,
+    EnduranceReportV1,
+    SeriesEnduranceResult,
+    compute_report_content_sha256,
+)
 from evalith.privacy import sanitize_text
 from evalith.schema import VerdictStatus
 
@@ -49,6 +54,7 @@ class EnduranceComparisonPolicy(BaseModel):
 
     require_matched_budgets: bool = True
     require_matched_cache_state: bool = True
+    verify_execution_order: bool = True
     require_exercised_pressure: bool = False
     allow_diagnostic_certification: Literal[False] = False
 
@@ -188,6 +194,8 @@ def _check_pair_compatibility(
     if policy.require_matched_budgets:
         if pair.candidate.plan.budgets != pair.incumbent.plan.budgets:
             issues.append("endurance budgets mismatch between candidate and incumbent")
+        if cm.workload_id and im.workload_id and cm.workload_id != im.workload_id:
+            issues.append(f"workload_id mismatch ({cm.workload_id} vs {im.workload_id})")
         if cm.schedule_sha256 != im.schedule_sha256:
             # Allow cache_state-only difference only when require_matched_cache_state is False.
             c_plan_norm = pair.candidate.plan.model_copy(update={"cache_state": "clean_start"})
@@ -198,6 +206,20 @@ def _check_pair_compatibility(
             ):
                 issues.append(
                     f"schedule/seed mismatch ({cm.schedule_sha256} vs {im.schedule_sha256})"
+                )
+    if policy.verify_execution_order:
+        c_start, c_end = cm.started_epoch_s, cm.finished_epoch_s
+        i_start, i_end = im.started_epoch_s, im.finished_epoch_s
+        if c_start > 0.0 and c_end > 0.0 and i_start > 0.0 and i_end > 0.0:
+            if pair.order == "AB" and c_end < i_start:
+                issues.append(
+                    "execution_order_mismatch: pair labeled AB (incumbent before candidate) "
+                    "but candidate finished strictly before incumbent started"
+                )
+            elif pair.order == "BA" and i_end < c_start:
+                issues.append(
+                    "execution_order_mismatch: pair labeled BA (candidate before incumbent) "
+                    "but incumbent finished strictly before candidate started"
                 )
     return issues
 
@@ -227,25 +249,81 @@ def _compare_single_series(
     cand_series_list: list[SeriesEnduranceResult] = []
     inc_series_list: list[SeriesEnduranceResult] = []
 
+    seen_run_ids: dict[str, str] = {}
+    seen_content_digests: dict[str, str] = {}
+    cand_identities: set[tuple[str, str]] = set()
+    inc_identities: set[tuple[str, str]] = set()
+
     for idx, pair in enumerate(pairs):
-        if pair.candidate.manifest.diagnostic_only or pair.incumbent.manifest.diagnostic_only:
+        if (
+            pair.candidate.manifest.diagnostic_only
+            or pair.incumbent.manifest.diagnostic_only
+            or pair.candidate.receipt_kind == "diagnostic"
+            or pair.incumbent.receipt_kind == "diagnostic"
+        ):
             diagnostic_blocked = True
+
+        # P0-2: Enforce unique run_id, unique recomputed content digest, and consistent version
+        # identity across all paired runs so cloned or run_id-renamed reports cannot forge AB/BA.
+        for role, rep in (("candidate", pair.candidate), ("incumbent", pair.incumbent)):
+            label = f"pair[{idx}].{role}"
+            rid = rep.manifest.run_id
+            if rid in seen_run_ids:
+                compat_issues.append(
+                    f"duplicate_run_id: {label} reuses run_id={rid!r} already seen in "
+                    f"{seen_run_ids[rid]}"
+                )
+            else:
+                seen_run_ids[rid] = label
+
+            digest = compute_report_content_sha256(rep)
+            if rep.manifest.content_sha256 and rep.manifest.content_sha256 != digest:
+                compat_issues.append(
+                    f"tampered_content_digest: {label} manifest content_sha256 does not match "
+                    "recomputed report digest"
+                )
+            if digest in seen_content_digests:
+                compat_issues.append(
+                    f"duplicate_report_content: {label} matches content digest of "
+                    f"{seen_content_digests[digest]} (cloned or non-independent replicate)"
+                )
+            else:
+                seen_content_digests[digest] = label
+
+        cand_identities.add(
+            (
+                pair.candidate.manifest.fingerprint.engine,
+                pair.candidate.manifest.fingerprint.version,
+            )
+        )
+        inc_identities.add(
+            (
+                pair.incumbent.manifest.fingerprint.engine,
+                pair.incumbent.manifest.fingerprint.version,
+            )
+        )
 
         compat_issues.extend(
             f"pair[{idx}]: {msg}" for msg in _check_pair_compatibility(pair, policy)
         )
 
-        # Gate failures on candidate ALWAYS reject performance admission.
+        # Gate failures on candidate ALWAYS reject performance admission, except APC-01
+        # (missing warm cached_tokens telemetry alone -> INCONCLUSIVE).
         if not pair.candidate.canonical_gates.passed:
             gate_failures.append(
                 f"pair[{idx}]: candidate canonical gates failed "
                 f"({', '.join(pair.candidate.canonical_gates.failed_case_ids)})"
             )
         if not pair.candidate.endurance_gates.passed:
-            gate_failures.append(
-                f"pair[{idx}]: candidate endurance gates failed "
-                f"({', '.join(pair.candidate.endurance_gates.failed_case_ids)})"
-            )
+            failed_ids = list(pair.candidate.endurance_gates.failed_case_ids)
+            if set(failed_ids) == {"apc_cache_telemetry"}:
+                insuff_issues.append(
+                    f"pair[{idx}]: APC-01 required mode missing warm cached_tokens telemetry"
+                )
+            else:
+                gate_failures.append(
+                    f"pair[{idx}]: candidate endurance gates failed ({', '.join(failed_ids)})"
+                )
         if not pair.incumbent.canonical_gates.passed or not pair.incumbent.endurance_gates.passed:
             compat_issues.append(f"pair[{idx}]: incumbent failed required correctness gates")
 
@@ -257,7 +335,23 @@ def _compare_single_series(
         cand_series_list.append(c_ser)
         inc_series_list.append(i_ser)
 
-        if not c_ser.passed:
+        if (
+            policy.require_matched_budgets
+            and c_ser.workload_prompts_sha256
+            and i_ser.workload_prompts_sha256
+            and c_ser.workload_prompts_sha256 != i_ser.workload_prompts_sha256
+        ):
+            compat_issues.append(
+                f"pair[{idx}]: prompt content digest mismatch "
+                f"({c_ser.workload_prompts_sha256} vs {i_ser.workload_prompts_sha256})"
+            )
+
+        only_missing_apc_telem = (
+            set(pair.candidate.endurance_gates.failed_case_ids) == {"apc_cache_telemetry"}
+            and not c_ser.partial_run
+            and len(c_ser.failure_reasons) == 0
+        )
+        if not c_ser.passed and not only_missing_apc_telem:
             gate_failures.append(
                 f"pair[{idx}]: candidate series {series_name} failed "
                 f"({'; '.join(c_ser.failure_reasons[:3]) or 'partial_or_failed'})"
@@ -281,14 +375,21 @@ def _compare_single_series(
                 f"pair[{idx}]: failed task rate {fail_rate:.3f} > {policy.max_failed_task_rate:.3f}"
             )
 
-        # Resource budget check (GPU memory)
+        # P1-1: GPU memory resource budget check.
+        # Configured + missing telemetry -> INCONCLUSIVE (never silently skipped!).
+        # Configured + exceeded -> REJECTED.
         mem_cap = policy.max_gpu_memory_mb or pair.candidate.plan.budgets.max_gpu_memory_mb
         if mem_cap is not None:
             peak_mem = _peak_gpu_memory_mb(c_ser)
-            if peak_mem is not None and peak_mem > mem_cap:
+            if peak_mem is None or pair.candidate.resource_budget_status == "telemetry_unavailable":
+                insuff_issues.append(
+                    f"pair[{idx}]: GPU memory budget {mem_cap:.1f} MiB configured "
+                    "but GPU memory telemetry is unavailable"
+                )
+            elif peak_mem > mem_cap:
                 gate_failures.append(
                     f"pair[{idx}]: peak GPU memory {peak_mem:.1f} MiB "
-                f"exceeds budget {mem_cap:.1f} MiB"
+                    f"exceeds budget {mem_cap:.1f} MiB"
                 )
 
         # Sample sufficiency checks
@@ -311,14 +412,27 @@ def _compare_single_series(
             unex = ", ".join(c_ser.pressure_evidence.unexercised_paths)
             insuff_issues.append(f"pair[{idx}]: pressure unexercised ({unex})")
 
+    if len(cand_identities) > 1:
+        compat_issues.append(
+            f"inconsistent candidate versions across pairs: {sorted(cand_identities)}"
+        )
+    if len(inc_identities) > 1:
+        compat_issues.append(
+            f"inconsistent incumbent versions across pairs: {sorted(inc_identities)}"
+        )
+
     if len(pairs) < policy.min_ab_ba_pairs:
         insuff_issues.append(
             f"insufficient paired runs ({len(pairs)} < min_ab_ba_pairs={policy.min_ab_ba_pairs})"
         )
-    if policy.require_ab_ba_order and set(orders_observed) != {"AB", "BA"}:
-        insuff_issues.append(
-            f"missing balanced AB/BA ordering (observed={orders_observed}; require both AB and BA)"
-        )
+    if policy.require_ab_ba_order:
+        ab_count = orders_observed.count("AB")
+        ba_count = orders_observed.count("BA")
+        if ab_count == 0 or ba_count == 0 or ab_count != ba_count:
+            insuff_issues.append(
+                f"unbalanced AB/BA ordering (observed={orders_observed}; "
+                f"AB={ab_count}, BA={ba_count}; require equal non-zero AB and BA counts)"
+            )
 
     # Independent cold vs warm TTFT deltas (overall)
     cold_delta = _make_latency_delta(

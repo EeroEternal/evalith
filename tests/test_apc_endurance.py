@@ -16,7 +16,7 @@ from typer.testing import CliRunner
 from evalith import endurance
 from evalith.cli import app
 from evalith.client import ChatCompletionResult
-from evalith.compare import load_receipt
+from evalith.compare import evaluate_verdict, load_receipt, save_receipt
 from evalith.endurance import (
     PHASE_ORDER,
     EnduranceBudgets,
@@ -24,7 +24,9 @@ from evalith.endurance import (
     EnduranceReportV1,
     builtin_endurance_profile,
     check_endurance_headroom,
+    compute_report_content_sha256,
     endurance_report_to_receipt,
+    list_builtin_endurance_profiles,
     run_endurance_benchmark,
     save_endurance_report,
 )
@@ -173,6 +175,7 @@ class EnduranceFixtureClient:
         self.call_seq = 0
         self.seen_secrets: list[str] = []
         self.seen_shared_prefixes: set[str] = set()
+        self.seen_messages: list[list[dict]] = []
 
     def check_health(self, *, timeout_s: float = 5.0) -> bool:
         return True
@@ -196,6 +199,7 @@ class EnduranceFixtureClient:
         **kwargs,
     ) -> ChatCompletionResult:
         self.call_seq += 1
+        self.seen_messages.append([dict(m) for m in messages])
         phase = (extra_headers or {}).get("x-evalith-phase", "")
         self.seen_phases.append(phase)
         branch_id = (extra_headers or {}).get("x-agent-branch-id", "")
@@ -221,7 +225,15 @@ class EnduranceFixtureClient:
         is_cold = (len(messages) == 1 and not shared_warm) or phase == "cold_control_fork_parity"
         prompt_tokens = sum(max(16, len(str(m.get("content") or "").split())) for m in messages)
         cached_tokens = 0 if is_cold else max(0, prompt_tokens - 128)
-        if phase == "phase1_cold_baseline" and self.fault == "cold_unexpected_cache":
+        reported_cache = True
+        if self.fault == "zero_apc_cache":
+            cached_tokens = 0
+        elif self.fault == "missing_apc_cache_telemetry":
+            cached_tokens = 0
+            reported_cache = False
+        elif self.fault == "cold_control_contaminated" and phase == "cold_control_fork_parity":
+            cached_tokens = prompt_tokens - 16
+        elif phase == "phase1_cold_baseline" and self.fault == "cold_unexpected_cache":
             cached_tokens = prompt_tokens - 16
 
         base = ChatCompletionResult(
@@ -236,7 +248,7 @@ class EnduranceFixtureClient:
             wall_s=(self.cold_ttft_ms if is_cold else self.warm_ttft_ms) / 1000.0 + 0.08,
             stream_done=True,
             reported_usage=True,
-            reported_cache=True,
+            reported_cache=reported_cache,
         )
 
         # Fault injections for partial runs / timeouts
@@ -605,6 +617,8 @@ def _make_run(
     for ser in report.series.values():
         sim_wall = max(0.1, sum(t.wall_s for t in ser.traces if not t.is_cold_control))
         ser.wall_s = round(sim_wall, 3)
+        ser.measured_wall_s = round(sim_wall, 3)
+        ser.total_execution_wall_s = round(sim_wall + ser.cold_control_wall_s, 3)
         ser.successful_tasks_per_hour = round(
             3600.0 * ser.sample_counts.completed_tasks / sim_wall, 2
         )
@@ -628,16 +642,32 @@ def _make_run(
             pm.slo_goodput_tasks_per_hour = round(
                 pm.successful_tasks_per_hour * pm.slo_goodput_ratio, 2
             )
+    # Recompute content_sha256 after normalizing deterministic test timings.
+    report = report.model_copy(
+        update={
+            "manifest": report.manifest.model_copy(
+                update={"content_sha256": compute_report_content_sha256(report)}
+            )
+        }
+    )
     return report
 
 
 def test_comparison_catches_faster_cold_ttft_with_worse_warm_tails(pass_canonical_gates):
-    inc_ab = _make_run(pass_canonical_gates, cold_ttft_ms=400.0, warm_ttft_ms=50.0, version="inc")
-    inc_ba = _make_run(pass_canonical_gates, cold_ttft_ms=400.0, warm_ttft_ms=50.0, version="inc")
-    # Candidate is 20% faster on cold TTFT (320ms vs 400ms),
-    # but 40% slower on warm TTFT (70ms vs 50ms).
-    cand_ab = _make_run(pass_canonical_gates, cold_ttft_ms=320.0, warm_ttft_ms=70.0, version="cand")
-    cand_ba = _make_run(pass_canonical_gates, cold_ttft_ms=320.0, warm_ttft_ms=70.0, version="cand")
+    # Pair 1 (AB): incumbent then candidate (seed 42)
+    inc_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=400.0, warm_ttft_ms=50.0, version="inc", seed=42
+    )
+    cand_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=320.0, warm_ttft_ms=70.0, version="cand", seed=42
+    )
+    # Pair 2 (BA): candidate then incumbent (seed 43)
+    cand_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=320.0, warm_ttft_ms=70.0, version="cand", seed=43
+    )
+    inc_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=400.0, warm_ttft_ms=50.0, version="inc", seed=43
+    )
 
     verdict = compare_endurance_runs(
         [
@@ -660,10 +690,18 @@ def test_comparison_catches_faster_cold_ttft_with_worse_warm_tails(pass_canonica
 
 
 def test_comparison_accepts_matched_ab_ba_warm_improvement(pass_canonical_gates):
-    inc_ab = _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc")
-    inc_ba = _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc")
-    cand_ab = _make_run(pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=60.0, version="cand")
-    cand_ba = _make_run(pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=60.0, version="cand")
+    inc_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc", seed=42
+    )
+    cand_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=60.0, version="cand", seed=42
+    )
+    cand_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=60.0, version="cand", seed=43
+    )
+    inc_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc", seed=43
+    )
 
     verdict = compare_endurance_runs(
         [
@@ -680,16 +718,36 @@ def test_comparison_accepts_matched_ab_ba_warm_improvement(pass_canonical_gates)
 
 def test_diagnostic_runs_can_never_certify_accepted(pass_canonical_gates):
     inc_ab = _make_run(
-        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, diagnostic_only=True
-    )
-    inc_ba = _make_run(
-        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, diagnostic_only=True
+        pass_canonical_gates,
+        cold_ttft_ms=300.0,
+        warm_ttft_ms=80.0,
+        diagnostic_only=True,
+        version="inc",
+        seed=42,
     )
     cand_ab = _make_run(
-        pass_canonical_gates, cold_ttft_ms=290.0, warm_ttft_ms=55.0, diagnostic_only=True
+        pass_canonical_gates,
+        cold_ttft_ms=290.0,
+        warm_ttft_ms=55.0,
+        diagnostic_only=True,
+        version="cand",
+        seed=42,
     )
     cand_ba = _make_run(
-        pass_canonical_gates, cold_ttft_ms=290.0, warm_ttft_ms=55.0, diagnostic_only=True
+        pass_canonical_gates,
+        cold_ttft_ms=290.0,
+        warm_ttft_ms=55.0,
+        diagnostic_only=True,
+        version="cand",
+        seed=43,
+    )
+    inc_ba = _make_run(
+        pass_canonical_gates,
+        cold_ttft_ms=300.0,
+        warm_ttft_ms=80.0,
+        diagnostic_only=True,
+        version="inc",
+        seed=43,
     )
 
     verdict = compare_endurance_runs(
@@ -964,10 +1022,14 @@ def test_cli_endurance_http_end_to_end_and_evolith_receipt(tmp_path: Path):
         assert (p2_tel.kv_evictions.delta or 0) > 0
         assert p2_tel.peak_gpu_memory_used_mb == 24500.0
 
-        # Validate Evolith ReceiptV1 wire compatibility
+        # Validate Evolith ReceiptV1 wire compatibility (smoke profile is diagnostic-only ->
+        # fail-closed certification_eligible=False so Evolith cannot promote smoke runs!)
         receipt = load_receipt(receipt_path)
         assert receipt.schema_version == "evalith.receipt.v1"
-        assert receipt.gates.passed is True
+        assert receipt.receipt_kind == "diagnostic"
+        assert receipt.certification_eligible is False
+        assert receipt.gates.passed is False
+        assert "certification_eligibility" in receipt.gates.failed_case_ids
         assert len(receipt.scenarios) == 6
         assert receipt.agent_trace is not None
         assert receipt.fingerprint.extra_flags["endurance_profile"] == "smoke"
@@ -1022,23 +1084,43 @@ def test_cli_endurance_fails_nonzero_on_gate_failure_and_compare_cli_exit_codes(
     cand_reg1 = tmp_path / "cand_reg1.json"
     cand_reg2 = tmp_path / "cand_reg2.json"
 
+    # Pair 1 (AB): incumbent then candidate (seed 42)
     save_endurance_report(
-        _make_run(pass_canonical_gates, cold_ttft_ms=400.0, warm_ttft_ms=60.0), inc1
+        _make_run(
+            pass_canonical_gates, cold_ttft_ms=400.0, warm_ttft_ms=60.0, version="inc", seed=42
+        ),
+        inc1,
     )
     save_endurance_report(
-        _make_run(pass_canonical_gates, cold_ttft_ms=400.0, warm_ttft_ms=60.0), inc2
+        _make_run(
+            pass_canonical_gates, cold_ttft_ms=390.0, warm_ttft_ms=45.0, version="cand", seed=42
+        ),
+        cand_win1,
     )
     save_endurance_report(
-        _make_run(pass_canonical_gates, cold_ttft_ms=390.0, warm_ttft_ms=45.0), cand_win1
+        _make_run(
+            pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=90.0, version="cand", seed=42
+        ),
+        cand_reg1,
+    )
+    # Pair 2 (BA): candidate then incumbent (seed 43)
+    save_endurance_report(
+        _make_run(
+            pass_canonical_gates, cold_ttft_ms=390.0, warm_ttft_ms=45.0, version="cand", seed=43
+        ),
+        cand_win2,
     )
     save_endurance_report(
-        _make_run(pass_canonical_gates, cold_ttft_ms=390.0, warm_ttft_ms=45.0), cand_win2
+        _make_run(
+            pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=90.0, version="cand", seed=43
+        ),
+        cand_reg2,
     )
     save_endurance_report(
-        _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=90.0), cand_reg1
-    )
-    save_endurance_report(
-        _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=90.0), cand_reg2
+        _make_run(
+            pass_canonical_gates, cold_ttft_ms=400.0, warm_ttft_ms=60.0, version="inc", seed=43
+        ),
+        inc2,
     )
 
     md_out = tmp_path / "compare.md"
@@ -1131,10 +1213,18 @@ def test_core_modules_free_of_torch_cuda_and_z3():
 
 
 def test_window_drift_regression_is_rejected(pass_canonical_gates):
-    inc1 = _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=50.0)
-    inc2 = _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=50.0)
-    cand1 = _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=50.0)
-    cand2 = _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=50.0)
+    inc1 = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=50.0, version="inc", seed=42
+    )
+    cand1 = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=50.0, version="cand", seed=42
+    )
+    cand2 = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=50.0, version="cand", seed=43
+    )
+    inc2 = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=50.0, version="inc", seed=43
+    )
 
     for rep in (inc1, inc2):
         rep.series["tool_use"].window_drift.window_count = 3
@@ -1170,4 +1260,333 @@ def test_clean_start_vs_preloaded_rejects_mismatched_seed(pass_canonical_gates):
     res = compare_clean_start_vs_preloaded(clean, preloaded)
     assert res.compatible is False
     assert any("seed mismatch" in i for i in res.compatibility_issues)
+
+
+# =============================================================================
+# 5. Adversarial Negative Regression Tests (P0-1, P0-2, P0-3, P1-1, P1-2, P2)
+# =============================================================================
+
+
+def test_p0_1_diagnostic_receipt_cannot_be_certified_by_evalith_or_evolith(
+    pass_canonical_gates,
+    tmp_path: Path,
+):
+    """Diagnostic endurance receipts MUST fail-closed in Evalith AND Evolith adjudication."""
+    diag_report = _make_run(
+        pass_canonical_gates,
+        cold_ttft_ms=250.0,
+        warm_ttft_ms=20.0,
+        diagnostic_only=True,
+        version="cand-smoke",
+    )
+    assert diag_report.passed is True
+    assert diag_report.receipt_kind == "diagnostic"
+    assert diag_report.certification_eligible is False
+
+    receipt = endurance_report_to_receipt(diag_report)
+    assert receipt.receipt_kind == "diagnostic"
+    assert receipt.certification_eligible is False
+    assert receipt.gates.passed is False
+    assert "certification_eligibility" in receipt.gates.failed_case_ids
+
+    # Evalith compare MUST NOT return ACCEPTED (even without incumbent).
+    ev_verdict = evaluate_verdict(receipt)
+    assert ev_verdict.status != VerdictStatus.ACCEPTED
+
+    # Direct Evalith -> Evolith cross-repo negative test (when sibling evolith repo exists).
+    evolith_src = Path(__file__).resolve().parents[2] / "evolith" / "src"
+    if evolith_src.is_dir():
+        import sys
+
+        if str(evolith_src) not in sys.path:
+            sys.path.insert(0, str(evolith_src))
+        from evolith.core.evalith_receipt import (
+            EvalithVerdictStatus,
+            adjudicate_evalith_receipt,
+            load_evalith_receipt,
+        )
+
+        rec_path = tmp_path / "diag.receipt.v1.json"
+        save_receipt(receipt, rec_path)
+        loaded = load_evalith_receipt(rec_path, enforce_privacy=True)
+        evo_verdict = adjudicate_evalith_receipt(loaded)
+        assert evo_verdict.status != EvalithVerdictStatus.ACCEPTED
+
+
+def test_p0_2_duplicate_and_renamed_ab_ba_reports_are_inconclusive(pass_canonical_gates):
+    """Reusing the same report pair as AB and BA (even after renaming run_id) -> INCONCLUSIVE."""
+    inc = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc", seed=42
+    )
+    cand = _make_run(
+        pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=55.0, version="cand", seed=42
+    )
+
+    # 1) Exact same objects tagged AB and BA
+    v_dup = compare_endurance_runs(
+        [
+            PairedEnduranceRun(order="AB", candidate=cand, incumbent=inc),
+            PairedEnduranceRun(order="BA", candidate=cand, incumbent=inc),
+        ],
+        policy=EnduranceComparisonPolicy(min_warm_samples_per_run=5),
+    )
+    assert v_dup.status == VerdictStatus.INCONCLUSIVE
+    sv = v_dup.series_verdicts["tool_use"]
+    assert any("duplicate_run_id" in i for i in sv.compatibility_issues)
+    assert any("duplicate_report_content" in i for i in sv.compatibility_issues)
+
+    # 2) Mutating ONLY run_id & timestamps on cloned reports STILL caught by content_sha256!
+    cand_clone = cand.model_copy(
+        update={
+            "manifest": cand.manifest.model_copy(
+                update={
+                    "run_id": "forged-cand-run-2",
+                    "started_epoch_s": cand.manifest.finished_epoch_s + 10.0,
+                    "finished_epoch_s": cand.manifest.finished_epoch_s + 20.0,
+                }
+            )
+        }
+    )
+    inc_clone = inc.model_copy(
+        update={
+            "manifest": inc.manifest.model_copy(
+                update={
+                    "run_id": "forged-inc-run-2",
+                    "started_epoch_s": cand.manifest.finished_epoch_s + 30.0,
+                    "finished_epoch_s": cand.manifest.finished_epoch_s + 40.0,
+                }
+            )
+        }
+    )
+    v_cloned = compare_endurance_runs(
+        [
+            PairedEnduranceRun(order="AB", candidate=cand, incumbent=inc),
+            PairedEnduranceRun(order="BA", candidate=cand_clone, incumbent=inc_clone),
+        ],
+        policy=EnduranceComparisonPolicy(min_warm_samples_per_run=5),
+    )
+    assert v_cloned.status == VerdictStatus.INCONCLUSIVE
+    assert any(
+        "duplicate_report_content" in i
+        for i in v_cloned.series_verdicts["tool_use"].compatibility_issues
+    )
+
+    # 3) Execution order mismatch: cand ran before inc, yet labeled AB
+    cand_early = _make_run(
+        pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=55.0, version="cand", seed=42
+    )
+    inc_late = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc", seed=42
+    )
+    cand_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=55.0, version="cand", seed=43
+    )
+    inc_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc", seed=43
+    )
+    v_order = compare_endurance_runs(
+        [
+            PairedEnduranceRun(order="AB", candidate=cand_early, incumbent=inc_late),
+            PairedEnduranceRun(order="BA", candidate=cand_ba, incumbent=inc_ba),
+        ],
+        policy=EnduranceComparisonPolicy(min_warm_samples_per_run=5),
+    )
+    assert v_order.status == VerdictStatus.INCONCLUSIVE
+    assert any(
+        "execution_order_mismatch" in i
+        for i in v_order.series_verdicts["tool_use"].compatibility_issues
+    )
+
+
+def test_p0_3_apc_zero_cache_and_missing_cache_and_cold_contamination(pass_canonical_gates):
+    """Enforce APC-01..04: zero reuse fails, missing cache is INCONCLUSIVE, hot cold-ref fails."""
+    # APC-02: apc_mode=required with cached_tokens=0 everywhere + reclaim telemetry MUST FAIL!
+    zero_rep = run_endurance_benchmark(
+        EnduranceFixtureClient(fault="zero_apc_cache"),
+        _smoke_plan(diagnostic_only=False, apc_mode="required"),
+        fingerprint=_fp(version="cand"),
+        telemetry=ScriptedTelemetryAdapter(mode="pressure"),
+    )
+    assert zero_rep.passed is False
+    assert zero_rep.endurance_gates.passed is False
+    assert "apc_cache_reuse" in zero_rep.endurance_gates.failed_case_ids
+    pe = zero_rep.series["tool_use"].pressure_evidence
+    assert pe.semantic_recovery_verified is True
+    assert pe.apc_cache_reuse_verified is False
+    assert pe.post_reclaim_recovery_verified is False
+    assert pe.post_reclaim_continuation_observed is False
+    assert pe.original_tail_recovery_verified is False
+    assert "apc_cache_reuse_unverified" in pe.unexercised_paths
+    assert "post_reclaim_continuation_unexercised" in pe.unexercised_paths
+    assert endurance_report_to_receipt(zero_rep).gates.passed is False
+
+    # APC-01: apc_mode=required with unreported cached_tokens -> INCONCLUSIVE in comparison
+    inc_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc", seed=42
+    )
+    cand_ab = _make_run(
+        pass_canonical_gates,
+        cold_ttft_ms=295.0,
+        warm_ttft_ms=55.0,
+        version="cand",
+        seed=42,
+        fault="missing_apc_cache_telemetry",
+    )
+    cand_ba = _make_run(
+        pass_canonical_gates,
+        cold_ttft_ms=295.0,
+        warm_ttft_ms=55.0,
+        version="cand",
+        seed=43,
+        fault="missing_apc_cache_telemetry",
+    )
+    inc_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc", seed=43
+    )
+    assert cand_ab.certification_eligible is False
+    assert endurance_report_to_receipt(cand_ab).gates.passed is False
+    v_apc01 = compare_endurance_runs(
+        [
+            PairedEnduranceRun(order="AB", candidate=cand_ab, incumbent=inc_ab),
+            PairedEnduranceRun(order="BA", candidate=cand_ba, incumbent=inc_ba),
+        ],
+        policy=EnduranceComparisonPolicy(min_warm_samples_per_run=5),
+    )
+    assert v_apc01.status == VerdictStatus.INCONCLUSIVE
+
+    # APC-04: cold fork control hits warm cache -> fork_vs_cold_parity gate FAILS
+    contam_rep = run_endurance_benchmark(
+        EnduranceFixtureClient(fault="cold_control_contaminated"),
+        _smoke_plan(diagnostic_only=False, apc_mode="required"),
+        fingerprint=_fp(version="cand"),
+        telemetry=ScriptedTelemetryAdapter(mode="pressure"),
+    )
+    assert contam_rep.passed is False
+    assert "fork_vs_cold_parity" in contam_rep.endurance_gates.failed_case_ids
+    assert any(
+        f.cold_ref_cache_contaminated for f in contam_rep.series["tool_use"].fork_parity
+    )
+
+
+def test_p1_1_gpu_budget_with_missing_telemetry_blocks_certification_and_returns_inconclusive(
+    pass_canonical_gates,
+):
+    """max_gpu_memory_mb=1.0 with unavailable GPU telemetry MUST NEVER return ACCEPTED."""
+    plan_s42 = _smoke_plan(
+        diagnostic_only=False,
+        seed=42,
+        budgets=EnduranceBudgets(max_gpu_memory_mb=1.0),
+    )
+    plan_s43 = _smoke_plan(
+        diagnostic_only=False,
+        seed=43,
+        budgets=EnduranceBudgets(max_gpu_memory_mb=1.0),
+    )
+    inc_ab = run_endurance_benchmark(
+        EnduranceFixtureClient(cold_ttft_ms=300.0, warm_ttft_ms=80.0),
+        plan_s42,
+        fingerprint=_fp(version="inc"),
+        telemetry=ScriptedTelemetryAdapter(mode="missing"),
+    )
+    cand_ab = run_endurance_benchmark(
+        EnduranceFixtureClient(cold_ttft_ms=295.0, warm_ttft_ms=50.0),
+        plan_s42,
+        fingerprint=_fp(version="cand"),
+        telemetry=ScriptedTelemetryAdapter(mode="missing"),
+    )
+    cand_ba = run_endurance_benchmark(
+        EnduranceFixtureClient(cold_ttft_ms=295.0, warm_ttft_ms=50.0),
+        plan_s43,
+        fingerprint=_fp(version="cand"),
+        telemetry=ScriptedTelemetryAdapter(mode="missing"),
+    )
+    inc_ba = run_endurance_benchmark(
+        EnduranceFixtureClient(cold_ttft_ms=300.0, warm_ttft_ms=80.0),
+        plan_s43,
+        fingerprint=_fp(version="inc"),
+        telemetry=ScriptedTelemetryAdapter(mode="missing"),
+    )
+
+    assert cand_ab.resource_budget_status == "telemetry_unavailable"
+    assert cand_ab.certification_eligible is False
+    assert endurance_report_to_receipt(cand_ab).gates.passed is False
+
+    verdict = compare_endurance_runs(
+        [
+            PairedEnduranceRun(order="AB", candidate=cand_ab, incumbent=inc_ab),
+            PairedEnduranceRun(order="BA", candidate=cand_ba, incumbent=inc_ba),
+        ],
+        policy=EnduranceComparisonPolicy(min_warm_samples_per_run=5),
+    )
+    assert verdict.status == VerdictStatus.INCONCLUSIVE
+    assert any(
+        "GPU memory telemetry is unavailable" in msg
+        for msg in verdict.series_verdicts["tool_use"].insufficiency_issues
+    )
+
+
+def test_p1_2_deterministic_workload_no_run_id_in_prompts_and_exact_isolated_cold_control(
+    pass_canonical_gates,
+):
+    """Different run_ids share prompt digests; isolated cold client keeps exact fork input."""
+    c1 = EnduranceFixtureClient()
+    c2 = EnduranceFixtureClient()
+    cold_c = EnduranceFixtureClient()
+    plan = _smoke_plan(seed=123, diagnostic_only=False)
+
+    r1 = run_endurance_benchmark(
+        c1,
+        plan,
+        fingerprint=_fp(),
+        telemetry=ScriptedTelemetryAdapter(mode="pressure"),
+        run_id="run-alpha-1111",
+    )
+    r2 = run_endurance_benchmark(
+        c2,
+        plan,
+        fingerprint=_fp(),
+        telemetry=ScriptedTelemetryAdapter(mode="pressure"),
+        cold_control_client=cold_c,
+        run_id="run-beta-9999",
+    )
+
+    assert r1.manifest.workload_id == r2.manifest.workload_id
+    s1, s2 = r1.series["tool_use"], r2.series["tool_use"]
+    assert s1.workload_prompts_sha256 == s2.workload_prompts_sha256
+    assert s1.measured_wall_s > 0.0
+    assert s1.total_execution_wall_s >= s1.measured_wall_s
+    assert s2.cold_control_input_mode == "isolated_endpoint_exact_input"
+
+    # Random run_id MUST NEVER appear in any prompt sent to the model.
+    for msgs in c1.seen_messages:
+        serialized = json.dumps(msgs)
+        assert "run-alpha-1111" not in serialized
+    for msgs in cold_c.seen_messages:
+        # Isolated cold control sends byte-exact fork_messages without injected system message.
+        assert msgs[0]["role"] != "system"
+
+
+def test_p2_2_deployment_realistic_5090_profiles_exist_and_respect_320k_kv_pool():
+    expected = {
+        "smoke",
+        "endurance_64k_30m",
+        "endurance_64k_60m",
+        "agent_4x48k",
+        "agent_4x64k",
+        "agent_4x74k_pressure",
+        "agent_shared_repo",
+        "agent_cache_pollution",
+    }
+    assert expected.issubset(set(list_builtin_endurance_profiles()))
+
+    p48 = builtin_endurance_profile("agent_4x48k").model_copy(
+        update={"budgets": EnduranceBudgets(max_model_len=131072, kv_cache_capacity_tokens=320000)}
+    )
+    assert check_endurance_headroom(p48).passed is True
+
+    p64 = builtin_endurance_profile("agent_4x64k").model_copy(
+        update={"budgets": EnduranceBudgets(max_model_len=131072, kv_cache_capacity_tokens=320000)}
+    )
+    assert check_endurance_headroom(p64).passed is True
+
 

@@ -159,6 +159,7 @@ class EndurancePlan(BaseModel):
     seed: int = Field(default=42, ge=0, le=2**31 - 1)
     enable_thinking: bool | None = None
     apc_mode: Literal["required", "diagnostic", "off"] = "required"
+    min_warm_cache_hit_ratio: float = Field(default=0.10, ge=0.0, le=1.0)
     cold_cache_max_tokens: int = Field(default=64, ge=0)
     run_canonical_gates: bool = True
     budgets: EnduranceBudgets = Field(default_factory=EnduranceBudgets)
@@ -172,13 +173,22 @@ class EndurancePlan(BaseModel):
             raise ValueError("endurance_max_cycles must be >= endurance_min_cycles")
         return self
 
+    def workload_id(self) -> str:
+        """Deterministic workload identity independent of run_id, cache_state, or diagnostic."""
+        payload = self.model_dump(
+            mode="json",
+            exclude={"diagnostic_only", "run_canonical_gates", "cache_state", "budgets"},
+        )
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        return hashlib.sha256(raw).hexdigest()[:16]
+
     def schedule_sha256(self) -> str:
         """Deterministic fingerprint of workload geometry & seed for matched comparisons."""
         payload = self.model_dump(
             mode="json",
             exclude={"diagnostic_only", "run_canonical_gates"},
         )
-        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         return hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -254,6 +264,121 @@ def builtin_endurance_profile(name: str) -> EndurancePlan:
             endurance_max_cycles=None,
             time_window_s=300.0,
         ),
+        "agent_4x48k": EndurancePlan(
+            profile_name="agent_4x48k",
+            series_mode="tool_use",
+            cache_state="clean_start",
+            diagnostic_only=False,
+            cold_baseline_sessions=4,
+            cold_baseline_tokens=8192,
+            interleaved_sessions=4,
+            target_context_tokens=49152,
+            turns_per_session=5,
+            shared_prefix_sessions=4,
+            shared_prefix_tokens=24576,
+            shared_suffix_tokens=1024,
+            resume_turns=2,
+            fork_hops=2,
+            tool_result_tokens=256,
+            max_tokens=384,
+            concurrency=4,
+            endurance_duration_s=1800.0,
+            endurance_min_cycles=2,
+            endurance_max_cycles=None,
+            time_window_s=300.0,
+        ),
+        "agent_4x64k": EndurancePlan(
+            profile_name="agent_4x64k",
+            series_mode="tool_use",
+            cache_state="clean_start",
+            diagnostic_only=False,
+            cold_baseline_sessions=4,
+            cold_baseline_tokens=8192,
+            interleaved_sessions=4,
+            target_context_tokens=65536,
+            turns_per_session=4,
+            shared_prefix_sessions=4,
+            shared_prefix_tokens=32768,
+            shared_suffix_tokens=1024,
+            resume_turns=2,
+            fork_hops=2,
+            tool_result_tokens=256,
+            max_tokens=256,
+            concurrency=4,
+            endurance_duration_s=1800.0,
+            endurance_min_cycles=2,
+            endurance_max_cycles=None,
+            time_window_s=300.0,
+        ),
+        "agent_4x74k_pressure": EndurancePlan(
+            profile_name="agent_4x74k_pressure",
+            series_mode="tool_use",
+            cache_state="clean_start",
+            diagnostic_only=False,
+            cold_baseline_sessions=4,
+            cold_baseline_tokens=8192,
+            interleaved_sessions=4,
+            target_context_tokens=75776,
+            turns_per_session=4,
+            shared_prefix_sessions=4,
+            shared_prefix_tokens=32768,
+            shared_suffix_tokens=1024,
+            resume_turns=2,
+            fork_hops=2,
+            tool_result_tokens=256,
+            max_tokens=256,
+            concurrency=4,
+            endurance_duration_s=1800.0,
+            endurance_min_cycles=2,
+            endurance_max_cycles=None,
+            time_window_s=300.0,
+        ),
+        "agent_shared_repo": EndurancePlan(
+            profile_name="agent_shared_repo",
+            series_mode="tool_use",
+            cache_state="clean_start",
+            diagnostic_only=False,
+            cold_baseline_sessions=4,
+            cold_baseline_tokens=8192,
+            interleaved_sessions=2,
+            target_context_tokens=32768,
+            turns_per_session=4,
+            shared_prefix_sessions=6,
+            shared_prefix_tokens=49152,
+            shared_suffix_tokens=2048,
+            resume_turns=2,
+            fork_hops=2,
+            tool_result_tokens=256,
+            max_tokens=384,
+            concurrency=6,
+            endurance_duration_s=1800.0,
+            endurance_min_cycles=2,
+            endurance_max_cycles=None,
+            time_window_s=300.0,
+        ),
+        "agent_cache_pollution": EndurancePlan(
+            profile_name="agent_cache_pollution",
+            series_mode="tool_use",
+            cache_state="clean_start",
+            diagnostic_only=False,
+            cold_baseline_sessions=4,
+            cold_baseline_tokens=8192,
+            interleaved_sessions=4,
+            target_context_tokens=49152,
+            turns_per_session=4,
+            shared_prefix_sessions=4,
+            shared_prefix_tokens=40960,
+            shared_suffix_tokens=2048,
+            resume_turns=3,
+            fork_hops=2,
+            tool_result_tokens=256,
+            max_tokens=256,
+            concurrency=4,
+            endurance_duration_s=1800.0,
+            endurance_min_cycles=3,
+            endurance_max_cycles=None,
+            time_window_s=300.0,
+        ),
     }
     if name not in profiles:
         avail = ", ".join(sorted(profiles))
@@ -262,7 +387,16 @@ def builtin_endurance_profile(name: str) -> EndurancePlan:
 
 
 def list_builtin_endurance_profiles() -> list[str]:
-    return ["smoke", "endurance_64k_30m", "endurance_64k_60m"]
+    return [
+        "smoke",
+        "endurance_64k_30m",
+        "endurance_64k_60m",
+        "agent_4x48k",
+        "agent_4x64k",
+        "agent_4x74k_pressure",
+        "agent_shared_repo",
+        "agent_cache_pollution",
+    ]
 
 
 class HeadroomCheckResult(BaseModel):
@@ -343,6 +477,8 @@ class RequestTraceRecord(BaseModel):
     is_fork: bool = False
     is_resume: bool = False
     is_cold_control: bool = False
+    prompt_sha256: str = ""
+    token_ids_sha256: str | None = None
     prompt_tokens: int = 0
     cached_tokens: int | None = None
     completion_tokens: int = 0
@@ -457,8 +593,12 @@ class ForkParityRecord(BaseModel):
     cycle_index: int = 0
     warm_fork_oracle_passed: bool = False
     cold_ref_oracle_passed: bool = False
+    cold_ref_cached_tokens: int | None = None
+    cold_ref_cache_contaminated: bool = False
     parity_matched: bool = False
     original_tail_recovered: bool = False
+    original_tail_cached_tokens: int | None = None
+    original_tail_cache_reused: bool = False
     fork_leakage_into_original: bool = False
     warm_fork_ttft_ms: float | None = None
     cold_ref_ttft_ms: float | None = None
@@ -466,9 +606,13 @@ class ForkParityRecord(BaseModel):
 
 
 class EndurancePressureEvidence(BaseModel):
-    """Explicit record of exercised pressure/recovery paths and unexercised gaps."""
+    """Explicit separation of semantic, APC cache, post-reclaim, and original-tail evidence."""
 
+    semantic_recovery_verified: bool = False
+    apc_cache_reuse_verified: bool = False
+    cache_telemetry_present: bool = False
     pressure_observed: bool = False
+    post_reclaim_recovery_verified: bool = False
     post_reclaim_continuation_observed: bool = False
     fork_vs_cold_parity_verified: bool = False
     original_tail_recovery_verified: bool = False
@@ -483,7 +627,15 @@ class SeriesEnduranceResult(BaseModel):
     passed: bool
     partial_run: bool = False
     wall_s: float = 0.0
+    measured_wall_s: float = 0.0
+    cold_control_wall_s: float = 0.0
+    total_execution_wall_s: float = 0.0
     cycles_completed: int = 0
+    workload_prompts_sha256: str = ""
+    cold_control_input_mode: Literal[
+        "isolated_endpoint_exact_input", "single_endpoint_deterministic_nonce"
+    ] = "single_endpoint_deterministic_nonce"
+    warm_cache_hit_ratio: float | None = None
     overall_cold_ttft_ms: QuantileSummary = Field(default_factory=QuantileSummary)
     overall_warm_ttft_ms: QuantileSummary = Field(default_factory=QuantileSummary)
     overall_tpot_ms: QuantileSummary = Field(default_factory=QuantileSummary)
@@ -515,11 +667,21 @@ class EnduranceManifest(BaseModel):
     schema_version: Literal["evalith.endurance.v1"] = ENDURANCE_SCHEMA_VERSION
     evalith_version: str = EVALITH_VERSION
     run_id: str
+    workload_id: str = ""
     created_at_utc: str = Field(
         default_factory=lambda: datetime.now(UTC).isoformat(timespec="seconds")
     )
+    started_at_utc: str = Field(
+        default_factory=lambda: datetime.now(UTC).isoformat(timespec="seconds")
+    )
+    finished_at_utc: str = Field(
+        default_factory=lambda: datetime.now(UTC).isoformat(timespec="seconds")
+    )
+    started_epoch_s: float = 0.0
+    finished_epoch_s: float = 0.0
     seed: int
     schedule_sha256: str
+    content_sha256: str = ""
     profile_name: str
     series_mode: Literal["tool_use", "synthetic_replay", "both"]
     cache_state: Literal["clean_start", "preloaded"]
@@ -540,8 +702,56 @@ class EnduranceReportV1(BaseModel):
     canonical_gates: GateSuiteResult
     endurance_gates: GateSuiteResult
     passed: bool
+    receipt_kind: Literal["certification", "measurement", "diagnostic"] = "measurement"
+    certification_eligible: bool = False
+    certification_block_reasons: list[str] = Field(default_factory=list)
+    resource_budget_status: Literal[
+        "unconfigured", "compliant", "violated", "telemetry_unavailable"
+    ] = "unconfigured"
     series: dict[str, SeriesEnduranceResult] = Field(default_factory=dict)
     notes: str = ""
+
+
+def compute_report_content_sha256(report: EnduranceReportV1) -> str:
+    """Compute a deterministic digest of measured traces & metrics independent of run_id/timestamps.
+
+    Prevents cloned or run_id-renamed reports from masquerading as independent AB/BA replicates.
+    """
+    payload: dict[str, Any] = {
+        "workload_id": report.manifest.workload_id,
+        "schedule_sha256": report.manifest.schedule_sha256,
+        "fingerprint": report.manifest.fingerprint.model_dump(mode="json"),
+        "series": {},
+    }
+    for sname in sorted(report.series):
+        s = report.series[sname]
+        payload["series"][sname] = {
+            "measured_wall_s": s.measured_wall_s,
+            "cold_control_wall_s": s.cold_control_wall_s,
+            "overall_cold_ttft_ms": s.overall_cold_ttft_ms.model_dump(mode="json"),
+            "overall_warm_ttft_ms": s.overall_warm_ttft_ms.model_dump(mode="json"),
+            "overall_tpot_ms": s.overall_tpot_ms.model_dump(mode="json"),
+            "tokens": s.tokens.model_dump(mode="json"),
+            "traces": [
+                (
+                    t.phase,
+                    t.session_id,
+                    t.turn_index,
+                    t.prompt_sha256,
+                    t.prompt_tokens,
+                    t.cached_tokens,
+                    t.completion_tokens,
+                    t.ttft_ms,
+                    t.tpot_ms,
+                    t.wall_s,
+                    t.elapsed_s,
+                    t.status,
+                )
+                for t in s.traces
+            ],
+        }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _quantiles(values: list[float]) -> QuantileSummary:
@@ -1036,6 +1246,11 @@ def _compute_time_windows(
     return windows, drift
 
 
+def _messages_sha256(messages: list[dict[str, Any]]) -> str:
+    raw = json.dumps(messages, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
 def _run_series(
     client: OpenAIEndpointClient,
     plan: EndurancePlan,
@@ -1044,10 +1259,13 @@ def _run_series(
     *,
     series: Literal["tool_use", "synthetic_replay"],
     run_id: str,
+    workload_id: str,
     overhead_tokens: int,
+    cold_control_client: OpenAIEndpointClient | None = None,
 ) -> SeriesEnduranceResult:
     """Execute all 6 phases + isolated cold control for one series."""
     tool_mode = series == "tool_use"
+    wl_tag = f"wl-{workload_id[:8]}"
     series_t0 = time.perf_counter()
     rng = random.Random(plan.seed + (0 if tool_mode else 10_000))
 
@@ -1097,10 +1315,12 @@ def _run_series(
         expected_reusable: int,
         use_tools: bool,
         extra_headers: dict[str, str] | None = None,
+        target_client: OpenAIEndpointClient | None = None,
     ) -> tuple[ChatCompletionResult, RequestTraceRecord]:
         nonlocal req_counter
         req_counter += 1
         req_id = f"{run_id}-{series[:4]}-{req_counter:05d}"
+        prompt_hash = _messages_sha256(messages)
         headers = {
             "x-agent-session-id": session_id,
             "x-agent-branch-id": branch_id,
@@ -1119,7 +1339,8 @@ def _run_series(
         if plan.enable_thinking is not None:
             kwargs["enable_thinking"] = plan.enable_thinking
 
-        out = client.chat_completion_messages(messages, **kwargs)
+        active_client = target_client if target_client is not None else client
+        out = active_client.chat_completion_messages(messages, **kwargs)
         elapsed = time.perf_counter() - series_t0
         cached_val = out.cached_tokens if out.reported_cache else None
         est_recomp = (
@@ -1154,6 +1375,7 @@ def _run_series(
             is_fork=is_fork,
             is_resume=is_resume,
             is_cold_control=is_cold_control,
+            prompt_sha256=prompt_hash,
             prompt_tokens=out.prompt_tokens,
             cached_tokens=cached_val,
             completion_tokens=out.completion_tokens,
@@ -1354,7 +1576,7 @@ def _run_series(
 
         for idx in range(plan.cold_baseline_sessions):
             sess_t0 = time.perf_counter()
-            sid = f"{run_id}-p1-s{idx}"
+            sid = f"{wl_tag}-p1-s{idx}"
             fact = _next_secret()
             all_private_secrets[sid] = fact
             k0 = f"K{idx}_0"
@@ -1364,7 +1586,7 @@ def _run_series(
                 builder,
                 target_tokens=plan.cold_baseline_tokens,
                 seed=plan.seed + 100 + idx,
-                nonce=f"{run_id}-cold-{idx}",
+                nonce=f"{wl_tag}-cold-{idx}",
                 private_fact=fact,
                 namespace=ns,
                 first_key=k0,
@@ -1479,7 +1701,7 @@ def _run_series(
         p2_sessions: list[_SessionState] = []
         midpoint_idx = max(1, plan.turns_per_session // 2)
         for idx in range(plan.interleaved_sessions):
-            sid = f"{run_id}-c{cycle_index}-p2-s{idx}"
+            sid = f"{wl_tag}-c{cycle_index}-p2-s{idx}"
             fact = _next_secret()
             all_private_secrets[sid] = fact
             total_keys = plan.turns_per_session + plan.resume_turns + 2
@@ -1490,7 +1712,7 @@ def _run_series(
                 builder,
                 target_tokens=plan.target_context_tokens,
                 seed=plan.seed + 1000 * (cycle_index + 1) + idx,
-                nonce=f"{run_id}-c{cycle_index}-long-{idx}",
+                nonce=f"{wl_tag}-c{cycle_index}-long-{idx}",
                 private_fact=fact,
                 namespace=ns,
                 first_key=keys[0],
@@ -1558,10 +1780,10 @@ def _run_series(
         shared_prefix_text = builder.make_text(
             plan.shared_prefix_tokens, plan.seed + 5000 + cycle_index
         )
-        shared_tag = f"{run_id}-c{cycle_index}-repo"
+        shared_tag = f"{wl_tag}-c{cycle_index}-repo"
         p3_sessions: list[_SessionState] = []
         for idx in range(plan.shared_prefix_sessions):
-            sid = f"{run_id}-c{cycle_index}-p3-s{idx}"
+            sid = f"{wl_tag}-c{cycle_index}-p3-s{idx}"
             fact = _next_secret()
             all_private_secrets[sid] = fact
             k0 = f"P3_C{cycle_index}_S{idx}_K0"
@@ -1571,7 +1793,7 @@ def _run_series(
                 builder,
                 target_tokens=plan.shared_suffix_tokens,
                 seed=plan.seed + 6000 * (cycle_index + 1) + idx,
-                nonce=f"{run_id}-c{cycle_index}-shared-{idx}",
+                nonce=f"{wl_tag}-c{cycle_index}-shared-{idx}",
                 private_fact=fact,
                 namespace=ns,
                 first_key=k0,
@@ -1803,12 +2025,15 @@ def _run_series(
                     orig_recovered = True
 
             cyc_durs["p5"].append(time.perf_counter() - f_t0)
+            orig_cached = orig_step.cached_tokens
             parity_rec = ForkParityRecord(
                 session_id=sess.session_id,
                 branch_id=fork_sess.branch_id,
                 cycle_index=cycle_index,
                 warm_fork_oracle_passed=(not fork_sess.failed),
                 original_tail_recovered=orig_recovered,
+                original_tail_cached_tokens=orig_cached,
+                original_tail_cache_reused=(orig_cached is not None and orig_cached > 0),
                 fork_leakage_into_original=fork_leaked_into_orig,
                 warm_fork_ttft_ms=warm_fork_ttft,
                 reason=fork_sess.error_code or sess.error_code,
@@ -1923,6 +2148,10 @@ def _run_series(
         completed=(cycles_completed >= plan.endurance_min_cycles and p6_fail == 0),
     )
 
+    # Capture measured_wall_s strictly BEFORE cold controls so cold control duration
+    # never pollutes formal goodput or task-per-hour throughput.
+    measured_wall_s = time.perf_counter() - series_t0
+
     # =========================================================================
     # Separate Cold-Control Fork Parity Verification (runs AFTER Phase 6 so it
     # NEVER evicts measured sessions!)
@@ -1932,19 +2161,27 @@ def _run_series(
     cc_durs: list[float] = []
     cc_ok = 0
     cc_fail = 0
+    cold_input_mode: Literal[
+        "isolated_endpoint_exact_input", "single_endpoint_deterministic_nonce"
+    ] = (
+        "isolated_endpoint_exact_input"
+        if cold_control_client is not None
+        else "single_endpoint_deterministic_nonce"
+    )
     for item in pending_cold_fork_controls:
         rec_obj: ForkParityRecord = item["record"]
         c_t0 = time.perf_counter()
-        # Prepend a unique cold-control nonce in system framing so this isolated control
-        # evaluates fresh without relying on warm APC state from Phase 5.
         cold_msgs = [dict(m) for m in item["messages"]]
-        cold_msgs.insert(
-            0,
-            {
-                "role": "system",
-                "content": f"Isolated Cold Control Verification {run_id}-{rec_obj.branch_id}.",
-            },
-        )
+        if cold_control_client is None:
+            # Single-endpoint fallback uses a deterministic workload tag (never random run_id)
+            # to bypass Phase 5 warm cache; isolated endpoints send byte-exact fork_messages.
+            cold_msgs.insert(
+                0,
+                {
+                    "role": "system",
+                    "content": f"Isolated Cold Control Verification {wl_tag}-{rec_obj.branch_id}.",
+                },
+            )
         cc_sess = _SessionState(
             session_id=f"cold-ctrl-{rec_obj.session_id}",
             branch_id=f"{rec_obj.branch_id}:cold_ref",
@@ -1972,10 +2209,23 @@ def _run_series(
                 is_cold_control=True,
                 expected_reusable=0 if hop == 1 else cc_sess.expected_reusable_tokens,
                 use_tools=tool_mode,
+                target_client=cold_control_client,
             )
             if hop == 1:
                 rec_obj.cold_ref_ttft_ms = trec.ttft_ms
-            if tool_mode:
+                rec_obj.cold_ref_cached_tokens = trec.cached_tokens
+                # APC-04: if cold control itself hits warm cache, the cold reference is invalid.
+                if (
+                    trec.cached_tokens is not None
+                    and trec.cached_tokens > plan.cold_cache_max_tokens
+                ):
+                    rec_obj.cold_ref_cache_contaminated = True
+                    trec.status = "error"
+                    trec.error_code = "cold_control_cache_contaminated"
+                    trec.oracle_passed = False
+                    cc_sess.failed = True
+                    cc_sess.error_code = "cold_control_cache_contaminated"
+            if not cc_sess.failed and tool_mode:
                 exp_args = {"branch": cc_sess.namespace, "step": hop}
                 err, call = _validate_typed_tool_call(
                     out,
@@ -2016,7 +2266,7 @@ def _run_series(
                             "content": json.dumps(payload),
                         }
                     )
-            else:
+            elif not cc_sess.failed:
                 err, _leaked = _validate_synthetic_turn(out, forbidden_secrets=set())
                 if err:
                     trec.status = "error"
@@ -2050,6 +2300,7 @@ def _run_series(
                 is_cold_control=True,
                 expected_reusable=cc_sess.expected_reusable_tokens,
                 use_tools=tool_mode,
+                target_client=cold_control_client,
             )
             if tool_mode:
                 err, _leaked = _validate_final_answer(
@@ -2078,11 +2329,14 @@ def _run_series(
             rec_obj.parity_matched = (
                 rec_obj.warm_fork_oracle_passed
                 and rec_obj.cold_ref_oracle_passed
+                and not rec_obj.cold_ref_cache_contaminated
                 and (item["warm_answer"] == cold_ans)
             )
         else:
             rec_obj.parity_matched = (
-                rec_obj.warm_fork_oracle_passed and rec_obj.cold_ref_oracle_passed
+                rec_obj.warm_fork_oracle_passed
+                and rec_obj.cold_ref_oracle_passed
+                and not rec_obj.cold_ref_cache_contaminated
             )
         if not rec_obj.parity_matched:
             cc_fail += 1
@@ -2093,6 +2347,8 @@ def _run_series(
         else:
             cc_ok += 1
 
+    cold_control_wall_s = time.perf_counter() - cc_t0
+    total_execution_wall_s = time.perf_counter() - series_t0
     all_traces.extend(cc_traces)
     cold_control_metrics = (
         _aggregate_phase_metrics(
@@ -2101,7 +2357,7 @@ def _run_series(
             cc_durs,
             cc_ok,
             cc_fail,
-            time.perf_counter() - cc_t0,
+            cold_control_wall_s,
             None,
             completed=(cc_fail == 0),
         )
@@ -2110,11 +2366,12 @@ def _run_series(
     )
 
     # =========================================================================
-    # Aggregate Series-Level Metrics, Windows, Drift & Pressure Evidence
+    # Aggregate Series-Level Metrics, Windows, Drift & 4-Way Recovery Evidence
     # =========================================================================
-    total_wall_s = time.perf_counter() - series_t0
     measured_traces = [t for t in all_traces if not t.is_cold_control]
-    windows, window_drift = _compute_time_windows(measured_traces, plan.time_window_s, total_wall_s)
+    windows, window_drift = _compute_time_windows(
+        measured_traces, plan.time_window_s, measured_wall_s
+    )
 
     overall_cold_ttfts = [t.ttft_ms for t in measured_traces if t.is_cold and t.status == "ok"]
     overall_warm_ttfts = [
@@ -2129,28 +2386,61 @@ def _run_series(
     total_timeouts = sum(t.timeout for t in measured_traces)
     total_slo_ok = sum(t.slo_compliant for t in measured_traces)
 
-    safe_wall = max(total_wall_s, 1e-6)
+    safe_wall = max(measured_wall_s, 1e-6)
     succ_tph = round(3600.0 * total_completed_tasks / safe_wall, 2)
     slo_ratio = (
         round(total_slo_ok / float(len(measured_traces)), 4) if measured_traces else 0.0
     )
 
-    exp_reusable_all = sum(t.expected_reusable_tokens for t in measured_traces if not t.is_cold)
+    warm_traces = [t for t in measured_traces if not t.is_cold]
+    warm_prompt_total = sum(t.prompt_tokens for t in warm_traces)
+    warm_cached_total = sum(
+        t.cached_tokens or 0 for t in warm_traces if t.cached_tokens is not None
+    )
+    exp_reusable_all = sum(t.expected_reusable_tokens for t in warm_traces)
     obs_cached_all = sum(
         min(t.cached_tokens or 0, t.expected_reusable_tokens)
-        for t in measured_traces
-        if (not t.is_cold) and t.cached_tokens is not None
+        for t in warm_traces
+        if t.cached_tokens is not None
     )
     est_recomp_all = sum(
         t.estimated_recomputed_tokens or 0
-        for t in measured_traces
-        if (not t.is_cold) and t.estimated_recomputed_tokens is not None
+        for t in warm_traces
+        if t.estimated_recomputed_tokens is not None
     )
-    unrep_warm_all = sum(
-        1 for t in measured_traces if (not t.is_cold) and t.cached_tokens is None
+    unrep_warm_all = sum(1 for t in warm_traces if t.cached_tokens is None)
+    cache_telemetry_present = bool(warm_traces) and unrep_warm_all == 0
+    warm_cache_hit_ratio = (
+        round(warm_cached_total / float(warm_prompt_total), 4)
+        if warm_prompt_total > 0 and cache_telemetry_present
+        else None
     )
 
-    # Pressure & unexercised path accounting (explicit, direct evidence required!)
+    # 1) Semantic recovery evidence (oracle + zero cross-session leakage)
+    semantic_recovery_ok = (
+        bool(measured_traces)
+        and all(t.oracle_passed and not t.leakage_detected for t in measured_traces)
+        and all(f.warm_fork_oracle_passed and f.original_tail_recovered for f in fork_records)
+    )
+
+    # 2) APC cache reuse evidence (actual cached_tokens > 0 & meets min_warm_cache_hit_ratio)
+    resume_reusable = [
+        t
+        for t in warm_traces
+        if t.is_resume and t.expected_reusable_tokens > 0 and t.status == "ok"
+    ]
+    resume_cache_reused = bool(resume_reusable) and all(
+        (t.cached_tokens is not None and t.cached_tokens > 0) for t in resume_reusable
+    )
+    apc_cache_reuse_ok = (
+        cache_telemetry_present
+        and warm_cached_total > 0
+        and warm_cache_hit_ratio is not None
+        and warm_cache_hit_ratio >= plan.min_warm_cache_hit_ratio
+        and resume_cache_reused
+    )
+
+    # Direct telemetry pressure & temporal ordering for post-reclaim recovery
     any_telem_avail = any(
         p.telemetry is not None and p.telemetry.telemetry_status != "unavailable"
         for p in phase_metrics.values()
@@ -2194,13 +2484,53 @@ def _run_series(
     pressure_observed = (
         kv_ev_observed or reclaim_observed or tail_ev_observed or high_cap_pressure
     )
-    resume_traces_ok = any(
-        t.is_resume and t.status == "ok" for t in measured_traces
+
+    # Find earliest timestamp where a monotonic reclaim/eviction increase actually occurred.
+    first_reclaim_elapsed_s: float | None = None
+    prev_kv_ev: int | None = None
+    prev_cp_rec: int | None = None
+    for snap in all_telemetry:
+        if snap.kv_evictions_total is not None:
+            if prev_kv_ev is not None and snap.kv_evictions_total > prev_kv_ev:
+                first_reclaim_elapsed_s = (
+                    snap.elapsed_s
+                    if first_reclaim_elapsed_s is None
+                    else min(first_reclaim_elapsed_s, snap.elapsed_s)
+                )
+            prev_kv_ev = snap.kv_evictions_total
+        if snap.checkpoint_reclaims_total is not None:
+            if prev_cp_rec is not None and snap.checkpoint_reclaims_total > prev_cp_rec:
+                first_reclaim_elapsed_s = (
+                    snap.elapsed_s
+                    if first_reclaim_elapsed_s is None
+                    else min(first_reclaim_elapsed_s, snap.elapsed_s)
+                )
+            prev_cp_rec = snap.checkpoint_reclaims_total
+
+    # 3) Post-reclaim recovery: requires direct reclaim/eviction BEFORE a subsequent warm
+    # resume turn that BOTH passed oracle AND achieved actual APC cache reuse (cached_tokens > 0).
+    post_reclaim_recovery_ok = (
+        (reclaim_observed or kv_ev_observed)
+        and first_reclaim_elapsed_s is not None
+        and any(
+            t.is_resume
+            and t.status == "ok"
+            and t.oracle_passed
+            and (t.cached_tokens is not None and t.cached_tokens > 0)
+            and t.elapsed_s >= first_reclaim_elapsed_s
+            for t in measured_traces
+        )
     )
-    post_reclaim_cont = (reclaim_observed or kv_ev_observed) and resume_traces_ok
-    fork_parity_ok = bool(fork_records) and all(f.parity_matched for f in fork_records)
+
+    # 4) Fork parity (including APC-04 cold control non-contamination) & Original-tail recovery
+    fork_parity_ok = bool(fork_records) and all(
+        f.parity_matched and not f.cold_ref_cache_contaminated for f in fork_records
+    )
     orig_tail_ok = bool(fork_records) and all(
-        f.original_tail_recovered and not f.fork_leakage_into_original for f in fork_records
+        f.original_tail_recovered
+        and not f.fork_leakage_into_original
+        and (plan.apc_mode != "required" or f.original_tail_cache_reused)
+        for f in fork_records
     )
 
     unexercised: list[str] = []
@@ -2208,13 +2538,17 @@ def _run_series(
         unexercised.append("engine_telemetry_unavailable")
     if counter_resets:
         unexercised.append("counter_reset_invalidated_telemetry")
+    if not cache_telemetry_present:
+        unexercised.append("apc_cache_telemetry_unavailable")
+    if not apc_cache_reuse_ok:
+        unexercised.append("apc_cache_reuse_unverified")
     if not kv_ev_observed:
         unexercised.append("kv_eviction_unexercised")
     if not reclaim_observed:
         unexercised.append("checkpoint_reclaim_unexercised")
     if not tail_ev_observed:
         unexercised.append("active_tail_eviction_unexercised")
-    if not post_reclaim_cont:
+    if not post_reclaim_recovery_ok:
         unexercised.append("post_reclaim_continuation_unexercised")
     if not fork_parity_ok:
         unexercised.append("fork_vs_cold_parity_unverified")
@@ -2222,14 +2556,21 @@ def _run_series(
         unexercised.append("original_tail_recovery_unverified")
 
     pressure = EndurancePressureEvidence(
+        semantic_recovery_verified=semantic_recovery_ok,
+        apc_cache_reuse_verified=apc_cache_reuse_ok,
+        cache_telemetry_present=cache_telemetry_present,
         pressure_observed=pressure_observed,
-        post_reclaim_continuation_observed=post_reclaim_cont,
+        post_reclaim_recovery_verified=post_reclaim_recovery_ok,
+        post_reclaim_continuation_observed=post_reclaim_recovery_ok,
         fork_vs_cold_parity_verified=fork_parity_ok,
         original_tail_recovery_verified=orig_tail_ok,
         counter_resets_detected=counter_resets,
         unexercised_paths=unexercised,
     )
 
+    apc_required_ok = plan.apc_mode != "required" or (
+        cache_telemetry_present and apc_cache_reuse_ok
+    )
     series_passed = (
         not partial_run
         and len(failure_reasons) == 0
@@ -2237,15 +2578,26 @@ def _run_series(
         and total_timeouts == 0
         and fork_parity_ok
         and orig_tail_ok
+        and apc_required_ok
         and all(p.completed for p in phase_metrics.values())
     )
+
+    prompts_digest = hashlib.sha256(
+        "|".join(t.prompt_sha256 for t in measured_traces).encode()
+    ).hexdigest()[:16]
 
     return SeriesEnduranceResult(
         series=series,
         passed=series_passed,
         partial_run=partial_run,
-        wall_s=round(total_wall_s, 3),
+        wall_s=round(measured_wall_s, 3),
+        measured_wall_s=round(measured_wall_s, 3),
+        cold_control_wall_s=round(cold_control_wall_s, 3),
+        total_execution_wall_s=round(total_execution_wall_s, 3),
         cycles_completed=cycles_completed,
+        workload_prompts_sha256=prompts_digest,
+        cold_control_input_mode=cold_input_mode,
+        warm_cache_hit_ratio=warm_cache_hit_ratio,
         overall_cold_ttft_ms=_quantiles(overall_cold_ttfts),
         overall_warm_ttft_ms=_quantiles(overall_warm_ttfts),
         overall_tpot_ms=_quantiles(overall_tpots),
@@ -2302,8 +2654,11 @@ def _evaluate_endurance_gates(
     plan: EndurancePlan,
     headroom: HeadroomCheckResult,
     series_results: dict[str, SeriesEnduranceResult],
-) -> GateSuiteResult:
-    """Evaluate all required fail-stop endurance correctness & resource gates."""
+) -> tuple[
+    GateSuiteResult,
+    Literal["unconfigured", "compliant", "violated", "telemetry_unavailable"],
+]:
+    """Evaluate all required fail-stop endurance correctness, APC recovery & resource gates."""
     cases: list[GateCaseResult] = [
         GateCaseResult(
             case_id="preflight_headroom",
@@ -2325,7 +2680,7 @@ def _evaluate_endurance_gates(
                 )
             )
             failed.append("run_completeness")
-        return GateSuiteResult(passed=False, cases=cases, failed_case_ids=failed)
+        return GateSuiteResult(passed=False, cases=cases, failed_case_ids=failed), "unconfigured"
 
     all_traces = [t for s in series_results.values() for t in s.traces]
     measured_traces = [t for t in all_traces if not t.is_cold_control]
@@ -2400,24 +2755,77 @@ def _evaluate_endurance_gates(
         )
     )
 
+    # APC-01 & APC-02: required mode MUST observe reported cache telemetry AND real cache reuse.
+    if plan.apc_mode == "required":
+        cache_telem_ok = all(
+            s.pressure_evidence.cache_telemetry_present for s in series_results.values()
+        )
+        cases.append(
+            GateCaseResult(
+                case_id="apc_cache_telemetry",
+                kind="endurance_apc_telemetry",
+                passed=cache_telem_ok,
+                reason=(
+                    ""
+                    if cache_telem_ok
+                    else "APC-01: apc_mode=required missing warm cached_tokens telemetry."
+                ),
+            )
+        )
+        apc_reuse_ok = (not cache_telem_ok) or all(
+            s.pressure_evidence.apc_cache_reuse_verified for s in series_results.values()
+        )
+        cases.append(
+            GateCaseResult(
+                case_id="apc_cache_reuse",
+                kind="endurance_apc_reuse",
+                passed=apc_reuse_ok,
+                reason=(
+                    ""
+                    if apc_reuse_ok
+                    else (
+                        "APC-02: apc_mode=required observed zero or insufficient warm APC "
+                        f"cache reuse (min_warm_cache_hit_ratio={plan.min_warm_cache_hit_ratio})."
+                    )
+                ),
+            )
+        )
+
     all_forks = [f for s in series_results.values() for f in s.fork_parity]
-    fork_parity_ok = bool(all_forks) and all(f.parity_matched for f in all_forks)
+    contaminated_forks = [f for f in all_forks if f.cold_ref_cache_contaminated]
+    fork_parity_ok = (
+        bool(all_forks)
+        and len(contaminated_forks) == 0
+        and all(f.parity_matched for f in all_forks)
+    )
+    fork_reason = ""
+    if contaminated_forks:
+        fork_reason = (
+            f"APC-04: {len(contaminated_forks)} cold-control fork reference(s) hit warm cache."
+        )
+    elif not fork_parity_ok:
+        fork_reason = (
+            "One or more midpoint forks failed deterministic parity "
+            "against isolated cold reference."
+        )
     cases.append(
         GateCaseResult(
             case_id="fork_vs_cold_parity",
             kind="endurance_fork_parity",
             passed=fork_parity_ok,
-            reason=""
-            if fork_parity_ok
-            else (
-                "One or more midpoint forks failed deterministic parity "
-                "against isolated cold reference."
-            ),
+            reason=fork_reason,
         )
     )
 
     orig_tail_ok = bool(all_forks) and all(
-        f.original_tail_recovered and not f.fork_leakage_into_original for f in all_forks
+        f.original_tail_recovered
+        and not f.fork_leakage_into_original
+        and (
+            plan.apc_mode != "required"
+            or f.original_tail_cached_tokens is None
+            or f.original_tail_cache_reused
+        )
+        for f in all_forks
     )
     cases.append(
         GateCaseResult(
@@ -2426,7 +2834,10 @@ def _evaluate_endurance_gates(
             passed=orig_tail_ok,
             reason=""
             if orig_tail_ok
-            else "Original branch failed recovery or observed fork leakage after midpoint fork.",
+            else (
+                "Original branch failed semantic recovery, observed fork leakage, "
+                "or lacked APC cache reuse after midpoint fork."
+            ),
         )
     )
 
@@ -2447,7 +2858,10 @@ def _evaluate_endurance_gates(
         )
     )
 
-    # Resource budget gate (optional max GPU memory)
+    # Resource budget gate (P1-1: missing GPU telemetry blocks certification when cap is set)
+    res_status: Literal["unconfigured", "compliant", "violated", "telemetry_unavailable"] = (
+        "unconfigured"
+    )
     mem_violation_reason = ""
     if plan.budgets.max_gpu_memory_mb is not None:
         peaks = [
@@ -2456,22 +2870,30 @@ def _evaluate_endurance_gates(
             for p in s.phases.values()
             if p.telemetry is not None and p.telemetry.peak_gpu_memory_used_mb is not None
         ]
-        if peaks and max(peaks) > plan.budgets.max_gpu_memory_mb:
+        if not peaks:
+            res_status = "telemetry_unavailable"
+        elif max(peaks) > plan.budgets.max_gpu_memory_mb:
+            res_status = "violated"
             mem_violation_reason = (
                 f"peak GPU memory {max(peaks):.1f} MiB > "
                 f"budget {plan.budgets.max_gpu_memory_mb:.1f} MiB"
             )
+        else:
+            res_status = "compliant"
     cases.append(
         GateCaseResult(
             case_id="resource_budget",
             kind="endurance_resource_budget",
-            passed=(mem_violation_reason == ""),
+            passed=(res_status != "violated"),
             reason=mem_violation_reason,
         )
     )
 
     failed_ids = [c.case_id for c in cases if not c.passed]
-    return GateSuiteResult(passed=len(failed_ids) == 0, cases=cases, failed_case_ids=failed_ids)
+    return (
+        GateSuiteResult(passed=len(failed_ids) == 0, cases=cases, failed_case_ids=failed_ids),
+        res_status,
+    )
 
 
 def run_endurance_benchmark(
@@ -2480,16 +2902,26 @@ def run_endurance_benchmark(
     *,
     fingerprint: EngineFingerprint,
     telemetry: TelemetryAdapter | None = None,
+    cold_control_client: OpenAIEndpointClient | None = None,
     run_id: str | None = None,
     allow_inferred_apc: bool = False,
 ) -> EnduranceReportV1:
     """Execute preflight headroom check, canonical gates, and 6-phase APC endurance benchmark."""
     rid = run_id or uuid.uuid4().hex[:12]
+    wl_id = plan.workload_id()
+    started_epoch = time.time()
+    started_utc = datetime.fromtimestamp(started_epoch, tz=UTC).isoformat(timespec="seconds")
     adapter = telemetry if telemetry is not None else NullTelemetryAdapter()
     headroom = check_endurance_headroom(plan)
 
     manifest = EnduranceManifest(
         run_id=rid,
+        workload_id=wl_id,
+        created_at_utc=started_utc,
+        started_at_utc=started_utc,
+        finished_at_utc=started_utc,
+        started_epoch_s=round(started_epoch, 6),
+        finished_epoch_s=round(started_epoch, 6),
         seed=plan.seed,
         schedule_sha256=plan.schedule_sha256(),
         profile_name=plan.profile_name,
@@ -2499,23 +2931,77 @@ def run_endurance_benchmark(
         fingerprint=fingerprint,
     )
 
+    def _finalize(
+        *,
+        canonical_gates: GateSuiteResult,
+        endurance_gates: GateSuiteResult,
+        passed: bool,
+        series_results: dict[str, SeriesEnduranceResult],
+        res_status: Literal["unconfigured", "compliant", "violated", "telemetry_unavailable"],
+        notes: str = "",
+    ) -> EnduranceReportV1:
+        finished_epoch = time.time()
+        finished_utc = datetime.fromtimestamp(finished_epoch, tz=UTC).isoformat(timespec="seconds")
+        block_reasons: list[str] = []
+        if plan.diagnostic_only:
+            block_reasons.append("diagnostic_only_run_cannot_certify")
+        if not canonical_gates.passed:
+            block_reasons.append(
+                f"canonical_gates_failed:{','.join(canonical_gates.failed_case_ids)}"
+            )
+        if not endurance_gates.passed:
+            block_reasons.append(
+                f"endurance_gates_failed:{','.join(endurance_gates.failed_case_ids)}"
+            )
+        if res_status == "telemetry_unavailable":
+            block_reasons.append("missing_gpu_memory_telemetry_for_budget")
+        if not passed and not block_reasons:
+            block_reasons.append("endurance_series_failed")
+
+        receipt_kind: Literal["certification", "measurement", "diagnostic"] = (
+            "diagnostic" if plan.diagnostic_only else "measurement"
+        )
+        cert_eligible = len(block_reasons) == 0
+
+        fin_manifest = manifest.model_copy(
+            update={
+                "finished_at_utc": finished_utc,
+                "finished_epoch_s": round(finished_epoch, 6),
+            }
+        )
+        rep = EnduranceReportV1(
+            manifest=fin_manifest,
+            plan=plan,
+            headroom=headroom,
+            canonical_gates=canonical_gates,
+            endurance_gates=endurance_gates,
+            passed=passed,
+            receipt_kind=receipt_kind,
+            certification_eligible=cert_eligible,
+            certification_block_reasons=block_reasons,
+            resource_budget_status=res_status,
+            series=series_results,
+            notes=notes,
+        )
+        digest = compute_report_content_sha256(rep)
+        rep = rep.model_copy(
+            update={"manifest": rep.manifest.model_copy(update={"content_sha256": digest})}
+        )
+        return sanitize_endurance_report(rep)
+
     if not headroom.passed:
         empty_canon = GateSuiteResult(passed=True, cases=[], failed_case_ids=[])
-        end_gates = _evaluate_endurance_gates(plan, headroom, {})
-        return sanitize_endurance_report(
-            EnduranceReportV1(
-                manifest=manifest,
-                plan=plan,
-                headroom=headroom,
-                canonical_gates=empty_canon,
-                endurance_gates=end_gates,
-                passed=False,
-                series={},
-                notes=(
-                    "Aborted before workload traffic: "
-                    "pre-flight KV/generation headroom check failed."
-                ),
-            )
+        end_gates, res_status = _evaluate_endurance_gates(plan, headroom, {})
+        return _finalize(
+            canonical_gates=empty_canon,
+            endurance_gates=end_gates,
+            passed=False,
+            series_results={},
+            res_status=res_status,
+            notes=(
+                "Aborted before workload traffic: "
+                "pre-flight KV/generation headroom check failed."
+            ),
         )
 
     if plan.run_canonical_gates:
@@ -2557,17 +3043,13 @@ def run_endurance_benchmark(
             ],
             failed_case_ids=["canonical_gates_prereq"],
         )
-        return sanitize_endurance_report(
-            EnduranceReportV1(
-                manifest=manifest,
-                plan=plan,
-                headroom=headroom,
-                canonical_gates=canonical_gates,
-                endurance_gates=end_gates,
-                passed=False,
-                series={},
-                notes="Fail-stop: canonical correctness/APC gate failed before endurance phases.",
-            )
+        return _finalize(
+            canonical_gates=canonical_gates,
+            endurance_gates=end_gates,
+            passed=False,
+            series_results={},
+            res_status="unconfigured",
+            notes="Fail-stop: canonical correctness/APC gate failed before endurance phases.",
         )
 
     builder = CalibratedPromptBuilder.calibrate(client)
@@ -2594,26 +3076,24 @@ def run_endurance_benchmark(
             adapter,
             series=s_name,
             run_id=rid,
+            workload_id=wl_id,
             overhead_tokens=overhead,
+            cold_control_client=cold_control_client,
         )
 
-    endurance_gates = _evaluate_endurance_gates(plan, headroom, series_results)
+    endurance_gates, res_status = _evaluate_endurance_gates(plan, headroom, series_results)
     overall_passed = (
         canonical_gates.passed
         and endurance_gates.passed
         and all(s.passed for s in series_results.values())
     )
 
-    return sanitize_endurance_report(
-        EnduranceReportV1(
-            manifest=manifest,
-            plan=plan,
-            headroom=headroom,
-            canonical_gates=canonical_gates,
-            endurance_gates=endurance_gates,
-            passed=overall_passed,
-            series=series_results,
-        )
+    return _finalize(
+        canonical_gates=canonical_gates,
+        endurance_gates=endurance_gates,
+        passed=overall_passed,
+        series_results=series_results,
+        res_status=res_status,
     )
 
 
@@ -2627,7 +3107,7 @@ def sanitize_endurance_report(report: EnduranceReportV1) -> EnduranceReportV1:
 
 
 def endurance_report_to_receipt(report: EnduranceReportV1) -> ReceiptV1:
-    """Convert an EnduranceReportV1 into a sanitized ReceiptV1 consumable by Evolith."""
+    """Convert an EnduranceReportV1 into a fail-closed, sanitized ReceiptV1 for Evolith."""
     primary_key = "tool_use" if "tool_use" in report.series else next(iter(report.series), None)
     primary = report.series.get(primary_key) if primary_key else None
 
@@ -2636,8 +3116,49 @@ def endurance_report_to_receipt(report: EnduranceReportV1) -> ReceiptV1:
         *report.canonical_gates.failed_case_ids,
         *report.endurance_gates.failed_case_ids,
     ]
+    block_reasons = list(report.certification_block_reasons)
+    if (
+        report.manifest.diagnostic_only
+        and "diagnostic_only_run_cannot_certify" not in block_reasons
+    ):
+        block_reasons.append("diagnostic_only_run_cannot_certify")
+    if (
+        report.resource_budget_status == "telemetry_unavailable"
+        and "missing_gpu_memory_telemetry_for_budget" not in block_reasons
+    ):
+        block_reasons.append("missing_gpu_memory_telemetry_for_budget")
+
+    cert_eligible = (
+        report.certification_eligible
+        and not report.manifest.diagnostic_only
+        and report.canonical_gates.passed
+        and report.endurance_gates.passed
+        and report.resource_budget_status != "telemetry_unavailable"
+        and len(block_reasons) == 0
+    )
+
+    # Fail-closed cross-repo guarantee (P0-1): embed an explicit certification_eligibility gate
+    # failure whenever a receipt is diagnostic or evidence-incomplete so no downstream ReceiptV1
+    # consumer (including Evolith) can ever promote it to ACCEPTED.
+    if not cert_eligible:
+        reason_str = "; ".join(block_reasons) or "endurance_receipt_not_certification_eligible"
+        combined_cases.append(
+            GateCaseResult(
+                case_id="certification_eligibility",
+                kind="certification_eligibility",
+                passed=False,
+                reason=reason_str,
+            )
+        )
+        if "certification_eligibility" not in combined_failed:
+            combined_failed.append("certification_eligibility")
+
     combined_gates = GateSuiteResult(
-        passed=(report.canonical_gates.passed and report.endurance_gates.passed),
+        passed=(
+            report.canonical_gates.passed
+            and report.endurance_gates.passed
+            and cert_eligible
+        ),
         cases=combined_cases,
         failed_case_ids=combined_failed,
     )
@@ -2744,13 +3265,22 @@ def endurance_report_to_receipt(report: EnduranceReportV1) -> ReceiptV1:
     extra_flags.update(
         {
             "endurance_profile": report.manifest.profile_name,
+            "workload_id": report.manifest.workload_id,
             "series_mode": report.manifest.series_mode,
             "cache_state": report.manifest.cache_state,
             "seed": report.manifest.seed,
             "schedule_sha256": report.manifest.schedule_sha256,
             "diagnostic_only": report.manifest.diagnostic_only,
+            "certification_eligible": cert_eligible,
+            "resource_budget_status": report.resource_budget_status,
             "never_reset_service": True,
             "pressure_observed": bool(primary and primary.pressure_evidence.pressure_observed),
+            "apc_cache_reuse_verified": bool(
+                primary and primary.pressure_evidence.apc_cache_reuse_verified
+            ),
+            "post_reclaim_recovery_verified": bool(
+                primary and primary.pressure_evidence.post_reclaim_recovery_verified
+            ),
             "unexercised_paths_count": (
                 len(primary.pressure_evidence.unexercised_paths) if primary else 0
             ),
@@ -2763,6 +3293,9 @@ def endurance_report_to_receipt(report: EnduranceReportV1) -> ReceiptV1:
         run_id=report.manifest.run_id,
         created_at_utc=report.manifest.created_at_utc,
         suite_id=f"apc_endurance_{report.manifest.profile_name}",
+        receipt_kind="diagnostic" if report.manifest.diagnostic_only else report.receipt_kind,
+        certification_eligible=cert_eligible,
+        certification_block_reasons=block_reasons,
         fingerprint=fp,
         gates=combined_gates,
         scenarios=scenarios,

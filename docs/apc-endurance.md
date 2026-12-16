@@ -38,13 +38,17 @@ unique preserved `tool_call_id`, stream completion, and final answer against an 
 
 - `smoke`: Short diagnostic profile exercising all 6 phases + isolated cold control (defaults to
   `diagnostic_only=true`; cannot certify a winner).
-- `endurance_64k_30m`: 4× 64K interleaved sessions, 4× shared-prefix agents, 30-minute Phase 6
-  endurance loop (`time_window_s=300`).
-- `endurance_64k_60m`: 4× 64K interleaved sessions, 4× shared-prefix agents, 60-minute Phase 6
-  endurance loop (`time_window_s=300`).
+- `agent_4x48k`: 4× 48K regular long-context workload (fits comfortably within a 320K KV pool).
+- `agent_4x64k`: 4× 64K near-capacity boundary workload tuned for a 320K KV pool.
+- `agent_4x74k_pressure`: 4× 74K checkpoint/KV pressure workload designed to trigger reclaim paths.
+- `agent_shared_repo`: 6× agents sharing a 48K repository prefix with distinct suffixes.
+- `agent_cache_pollution`: Alternating independent 48K sessions and 40K shared-prefix sessions to
+  stress stale-cache retention.
+- `endurance_64k_30m` / `endurance_64k_60m`: Extended 30- and 60-minute 64K endurance profiles.
 
 All lengths, session counts, concurrency, duration, SLOs, and KV/generation headroom budgets are
-configurable via CLI flags or `--config plan.yaml`.
+configurable via CLI flags or `--config plan.yaml`. Pass `--cold-control-endpoint` when a second
+isolated cold endpoint is available so Phase 5 cold fork parity sends byte-identical fork messages.
 
 ## Pre-Flight Headroom Check & Smoke Run
 
@@ -149,16 +153,23 @@ evalith endurance-compare \
 
 ### Verdict Exit Codes & Admission Rules
 
-- `0` (`ACCEPTED`): All canonical and endurance correctness gates passed, budgets and schedules
-  matched across balanced AB/BA pairs, zero warm-tail/TPOT/goodput/drift regressions, and
-  predeclared gain threshold met.
-- `1` (`REJECTED`): Any required correctness/isolation/fork-parity/completeness gate failed,
-  resource budget (`--max-gpu-memory-mb`) was exceeded, warm tails regressed (including faster cold
+- `0` (`ACCEPTED`): All canonical, endurance, and APC recovery (`APC-01`..`APC-05`) gates passed;
+  unique independent `run_id`s and recomputed `content_sha256` digests across balanced `AB`/`BA`
+  pairs with verified execution timestamps and consistent engine versions; deterministic
+  `workload_id` and `workload_prompts_sha256` matched (zero random `run_id` prompt pollution);
+  formal goodput measured strictly over `measured_wall_s` (excluding `cold_control_wall_s`);
+  zero warm-tail/TPOT/goodput/drift regressions; and predeclared gain threshold met.
+- `1` (`REJECTED`): Any required correctness/isolation/fork-parity/completeness/APC-reuse gate
+  failed (including `APC-02` zero warm reuse, `APC-04` contaminated cold reference, `APC-05`
+  oracle/leakage failure), GPU memory budget exceeded, warm tails regressed (including faster cold
   TTFT paired with worse warm tails, flagged as `cold_faster_warm_tail_worse`), or candidate failed
   to beat predeclared gain threshold.
-- `2` (`INCONCLUSIVE`): Diagnostic run (`diagnostic_only=true` can never certify a winner),
-  insufficient AB/BA pairs or warm samples, unbalanced order, unexercised required pressure paths,
-  or incompatible model/hardware/budget/schedule metadata.
+- `2` (`INCONCLUSIVE`): Diagnostic run (`diagnostic_only=true` emits `receipt_kind="diagnostic"`
+  and `certification_eligible=false` with a fail-closed `certification_eligibility` gate so neither
+  Evalith nor Evolith can promote it), cloned/duplicate AB/BA reports or mismatched execution
+  order, missing GPU memory telemetry when `--max-gpu-memory-mb` is configured, `APC-01` missing
+  warm `cached_tokens` telemetry, insufficient AB/BA pairs or warm samples, unexercised required
+  pressure paths, or incompatible model/hardware/budget/schedule metadata.
 
 ### Clean-Start vs Preloaded Runs
 

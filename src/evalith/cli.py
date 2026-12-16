@@ -337,7 +337,11 @@ def endurance_cmd(
         str,
         typer.Option(
             "--profile",
-            help="Built-in endurance profile: smoke, endurance_64k_30m, endurance_64k_60m.",
+            help=(
+                "Built-in endurance profile: smoke, endurance_64k_30m, endurance_64k_60m, "
+                "agent_4x48k, agent_4x64k, agent_4x74k_pressure, agent_shared_repo, "
+                "agent_cache_pollution."
+            ),
         ),
     ] = "smoke",
     config: Annotated[
@@ -386,6 +390,19 @@ def endurance_cmd(
         typer.Option("--enable-thinking/--no-enable-thinking"),
     ] = None,
     apc_mode: Annotated[str | None, typer.Option("--apc-mode")] = None,
+    min_warm_cache_hit_ratio: Annotated[
+        float | None, typer.Option("--min-warm-cache-hit-ratio")
+    ] = None,
+    cold_control_endpoint: Annotated[
+        str | None,
+        typer.Option(
+            "--cold-control-endpoint",
+            help=(
+                "Optional isolated cold endpoint for Phase 5 fork parity "
+                "(sends byte-exact fork messages without single-endpoint isolation framing)."
+            ),
+        ),
+    ] = None,
     skip_canonical_gates: Annotated[bool, typer.Option("--skip-canonical-gates")] = False,
     allow_inferred_apc: Annotated[bool, typer.Option("--allow-inferred-apc")] = False,
     metrics_url: Annotated[
@@ -451,6 +468,7 @@ def endurance_cmd(
             ("seed", seed),
             ("enable_thinking", enable_thinking),
             ("apc_mode", apc_mode),
+            ("min_warm_cache_hit_ratio", min_warm_cache_hit_ratio),
         ):
             if val is not None:
                 plan_updates[field_name] = val
@@ -478,6 +496,16 @@ def endurance_cmd(
     client = OpenAIEndpointClient(
         endpoint, model, api_key=api_key, timeout_s=plan.budgets.request_timeout_s
     )
+    cold_client = (
+        OpenAIEndpointClient(
+            cold_control_endpoint,
+            model,
+            api_key=api_key,
+            timeout_s=plan.budgets.request_timeout_s,
+        )
+        if cold_control_endpoint
+        else None
+    )
     adapters: list[TelemetryAdapter] = []
     if metrics_url:
         adapters.append(PrometheusMetricsAdapter(metrics_url, api_key=api_key))
@@ -500,6 +528,7 @@ def endurance_cmd(
         plan,
         fingerprint=fp,
         telemetry=telemetry,
+        cold_control_client=cold_client,
         allow_inferred_apc=allow_inferred_apc,
     )
     save_endurance_report(report, output)

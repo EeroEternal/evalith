@@ -446,13 +446,32 @@ def evaluate_verdict(
                 )
 
     primary_gain = weighted_tps_gain if weighted_tps_gain is not None else agent_goodput_gain
+    diag_or_ineligible = (
+        candidate.receipt_kind == "diagnostic"
+        or not candidate.certification_eligible
+        or bool(candidate.fingerprint.extra_flags.get("diagnostic_only"))
+    )
 
     if (pol.require_gates_pass and not candidate.gates.passed) or any_regression:
         status = VerdictStatus.REJECTED
+    elif diag_or_ineligible:
+        status = VerdictStatus.INCONCLUSIVE
+        block_detail = (
+            "; ".join(candidate.certification_block_reasons)
+            if candidate.certification_block_reasons
+            else f"receipt_kind={candidate.receipt_kind}"
+        )
+        reasons.append(f"Receipt is not eligible for certification ({block_detail}).")
     elif incumbent is None:
-        status = VerdictStatus.ACCEPTED if candidate.gates.passed else VerdictStatus.REJECTED
-        if not reasons:
-            reasons.append("Gates passed; no incumbent provided for relative regression check.")
+        if candidate.receipt_kind == "measurement":
+            status = VerdictStatus.INCONCLUSIVE
+            reasons.append(
+                "Measurement receipt requires a matched incumbent baseline for certification."
+            )
+        else:
+            status = VerdictStatus.ACCEPTED if candidate.gates.passed else VerdictStatus.REJECTED
+            if not reasons:
+                reasons.append("Gates passed; no incumbent provided for relative regression check.")
     elif primary_gain is None:
         status = VerdictStatus.INCONCLUSIVE
         reasons.append("No overlapping scenarios or agent-trace metrics between candidate and incumbent.")
