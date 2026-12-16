@@ -1034,8 +1034,11 @@ def _build_session_prompt(
                 f"START_KEY = {first_key}\n"
                 f"{suffix}\n"
                 "Call lookup_fact with key=START_KEY and namespace=NAMESPACE, then follow each "
-                "returned next_key until resolution is returned. At resolution reply with only "
-                "PRIVATE_FACT:RESOLUTION."
+                "returned next_key until resolution is returned. When the tool returns a "
+                "'resolution' field, reply with ONLY <actual_private_fact>:<actual_resolution> "
+                "(substitute the exact PRIVATE_FACT value above and the exact resolution value "
+                "returned by the tool separated by a colon, e.g. 123456:654321; do not output "
+                "the literal words PRIVATE_FACT or RESOLUTION)."
             )
         return (
             f"Shared Repository Archive {shared_prefix_tag}.\n"
@@ -1059,8 +1062,11 @@ def _build_session_prompt(
             f"Endurance Session {nonce}.\n"
             f"{body}\n"
             "Call lookup_fact with key=START_KEY and namespace=NAMESPACE, then follow each "
-            "returned next_key until resolution is returned. At resolution reply with only "
-            "PRIVATE_FACT:RESOLUTION."
+            "returned next_key until resolution is returned. When the tool returns a "
+            "'resolution' field, reply with ONLY <actual_private_fact>:<actual_resolution> "
+            "(substitute the exact PRIVATE_FACT value above and the exact resolution value "
+            "returned by the tool separated by a colon, e.g. 123456:654321; do not output "
+            "the literal words PRIVATE_FACT or RESOLUTION)."
         )
     return (
         f"Endurance Session {nonce}.\n"
@@ -1648,7 +1654,17 @@ def _run_series(
                 private_fact=fact,
                 keys=[k0],
                 resolution=res_code,
-                messages=[{"role": "user", "content": prompt}],
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            f"Cold Baseline Isolation {wl_tag}-cold-{idx}. "
+                            "Follow tool instructions strictly and substitute the actual "
+                            "PRIVATE_FACT and resolution values in the final answer."
+                        ),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
                 expected_reusable_tokens=0,
             )
             r0 = _run_tool_step(
@@ -1775,7 +1791,17 @@ def _run_series(
                     private_fact=fact,
                     keys=keys,
                     resolution=res_code,
-                    messages=[{"role": "user", "content": prompt}],
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                f"Session Isolation {wl_tag}-c{cycle_index}-long-{idx}. "
+                                "Follow tool instructions strictly and substitute the actual "
+                                "PRIVATE_FACT and resolution values in the final answer."
+                            ),
+                        },
+                        {"role": "user", "content": prompt},
+                    ],
                     expected_reusable_tokens=0,
                 )
             )
@@ -1858,7 +1884,17 @@ def _run_series(
                     private_fact=fact,
                     keys=[k0],
                     resolution=res_code,
-                    messages=[{"role": "user", "content": prompt}],
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                f"Shared Workspace {shared_tag}. "
+                                "Follow tool instructions strictly and substitute the actual "
+                                "PRIVATE_FACT and resolution values in the final answer."
+                            ),
+                        },
+                        {"role": "user", "content": prompt},
+                    ],
                     expected_reusable_tokens=plan.shared_prefix_tokens if idx > 0 else 0,
                 )
             )
@@ -1970,8 +2006,13 @@ def _run_series(
                         "content": (
                             f"Midpoint Fork {fork_branch_tag}. Call verify_checkpoint with "
                             f"branch={fork_branch_tag} and step=1, incrementing step for "
-                            f"{plan.fork_hops} hops until fork_resolution is returned, then "
-                            "reply with only PRIVATE_FACT:FORK_RESOLUTION."
+                            f"{plan.fork_hops} hops until fork_resolution is returned. When "
+                            "fork_resolution is returned, reply with ONLY "
+                            "<actual_private_fact>:<actual_fork_resolution> (substitute the "
+                            "exact PRIVATE_FACT value from the earlier session context and the "
+                            "exact fork_resolution value separated by a colon, e.g. "
+                            "123456:654321; do not output the literal words PRIVATE_FACT or "
+                            "FORK_RESOLUTION)."
                         ),
                     }
                 )
@@ -2236,13 +2277,14 @@ def _run_series(
         if cold_control_client is None:
             # Single-endpoint fallback uses a deterministic workload tag (never random run_id)
             # to bypass Phase 5 warm cache; isolated endpoints send byte-exact fork_messages.
-            cold_msgs.insert(
-                0,
-                {
+            iso_prefix = f"Isolated Cold Control Verification {wl_tag}-{rec_obj.branch_id}."
+            if cold_msgs and cold_msgs[0].get("role") == "system":
+                cold_msgs[0] = {
                     "role": "system",
-                    "content": f"Isolated Cold Control Verification {wl_tag}-{rec_obj.branch_id}.",
-                },
-            )
+                    "content": f"{iso_prefix} {cold_msgs[0].get('content', '')}",
+                }
+            else:
+                cold_msgs.insert(0, {"role": "system", "content": iso_prefix})
         cc_sess = _SessionState(
             session_id=f"cold-ctrl-{rec_obj.session_id}",
             branch_id=f"{rec_obj.branch_id}:cold_ref",

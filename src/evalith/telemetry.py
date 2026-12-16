@@ -74,6 +74,8 @@ _DEFAULT_PROM_CANDIDATES: dict[str, tuple[str, ...]] = {
         "xengine:kv_cache_usage_perc",
         "vllm:kv_cache_usage_perc",
         "vllm:gpu_cache_usage_perc",
+        "sglang:token_usage",
+        "sglang:full_token_usage",
     ),
     "gpu_memory_used_mb": (
         "zstep:gpu_memory_used_mb",
@@ -204,7 +206,7 @@ def parse_prometheus_text(text: str) -> dict[str, float]:
 
     parsed: dict[str, float] = {}
     for name, vals in agg.items():
-        if name.endswith("_perc") or name.endswith("_ratio"):
+        if name.endswith("_perc") or name.endswith("_ratio") or name.endswith("_usage"):
             parsed[name] = max(vals)
         else:
             parsed[name] = sum(vals)

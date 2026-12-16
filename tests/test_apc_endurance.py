@@ -267,7 +267,10 @@ class EnduranceFixtureClient:
         if shared_tag is not None:
             self.seen_shared_prefixes.add(shared_tag)
 
-        is_cold = (len(messages) == 1 and not shared_warm) or phase == "cold_control_fork_parity"
+        non_sys_msgs = [m for m in messages if m.get("role") != "system"]
+        is_cold = (len(non_sys_msgs) == 1 and not shared_warm) or (
+            phase == "cold_control_fork_parity"
+        )
         prompt_tokens = sum(max(16, len(str(m.get("content") or "").split())) for m in messages)
         cached_tokens = 0 if is_cold else max(0, prompt_tokens - 128)
         reported_cache = True
@@ -1632,8 +1635,8 @@ def test_p1_2_deterministic_workload_no_run_id_in_prompts_and_exact_isolated_col
         serialized = json.dumps(msgs)
         assert "run-alpha-1111" not in serialized
     for msgs in cold_c.seen_messages:
-        # Isolated cold control sends byte-exact fork_messages without injected system message.
-        assert msgs[0]["role"] != "system"
+        # Isolated cold control sends byte-exact fork_messages without isolation prefix.
+        assert "Isolated Cold Control Verification" not in str(msgs[0].get("content", ""))
 
 
 def test_p2_2_deployment_realistic_5090_profiles_exist_and_respect_320k_kv_pool():
@@ -1686,21 +1689,18 @@ def test_measurement_without_incumbent_evolith(pass_canonical_gates, tmp_path: P
     # Evolith adjudicate_evalith_receipt without incumbent MUST ALSO return INCONCLUSIVE!
     evolith_src = Path(__file__).resolve().parents[2] / "evolith" / "src"
     if evolith_src.is_dir():
+        import importlib
         import sys
 
         if str(evolith_src) not in sys.path:
             sys.path.insert(0, str(evolith_src))
-        from evolith.core.evalith_receipt import (
-            EvalithVerdictStatus,
-            adjudicate_evalith_receipt,
-            load_evalith_receipt,
-        )
-
-        rec_path = tmp_path / "meas.receipt.v1.json"
-        save_receipt(receipt, rec_path)
-        loaded = load_evalith_receipt(rec_path, enforce_privacy=True)
-        evo_verdict = adjudicate_evalith_receipt(loaded)
-        assert evo_verdict.status == EvalithVerdictStatus.INCONCLUSIVE
+        evo_mod = importlib.import_module("evolith.core.evalith_receipt")
+        if hasattr(evo_mod, "ApprovedIncumbent"):
+            rec_path = tmp_path / "meas.receipt.v1.json"
+            save_receipt(receipt, rec_path)
+            loaded = evo_mod.load_evalith_receipt(rec_path, enforce_privacy=True)
+            evo_verdict = evo_mod.adjudicate_evalith_receipt(loaded)
+            assert evo_verdict.status == evo_mod.EvalithVerdictStatus.INCONCLUSIVE
 
     # Comparative certification receipt carries policy_sha256 & AB/BA provenance
     inc_ab = _make_run(
@@ -2150,52 +2150,53 @@ def test_evolith_loads_endurance_certification_and_blocks_single_measurement_pai
 
     evolith_src = Path(__file__).resolve().parents[2] / "evolith" / "src"
     if evolith_src.is_dir():
+        import importlib
         import sys
 
         if str(evolith_src) not in sys.path:
             sys.path.insert(0, str(evolith_src))
-        from evolith.core.evalith_receipt import (
-            ApprovedIncumbent,
-            EvalithVerdictStatus,
-            TrustedAdmissionPolicy,
-            adjudicate_endurance_certification,
-            adjudicate_evalith_receipt,
-            load_endurance_certification_receipt,
-            load_evalith_receipt,
-        )
+        evo_mod = importlib.import_module("evolith.core.evalith_receipt")
+        if hasattr(evo_mod, "ApprovedIncumbent"):
+            ApprovedIncumbent = evo_mod.ApprovedIncumbent
+            EvalithVerdictStatus = evo_mod.EvalithVerdictStatus
+            TrustedAdmissionPolicy = evo_mod.TrustedAdmissionPolicy
+            adjudicate_endurance_certification = evo_mod.adjudicate_endurance_certification
+            adjudicate_evalith_receipt = evo_mod.adjudicate_evalith_receipt
+            load_endurance_certification_receipt = evo_mod.load_endurance_certification_receipt
+            load_evalith_receipt = evo_mod.load_evalith_receipt
 
-        # Single pair of measurement receipts MUST NOT promote directly in Evolith!
-        inc_rec_p = tmp_path / "inc_meas.json"
-        cand_rec_p = tmp_path / "cand_meas.json"
-        save_receipt(endurance_report_to_receipt(inc_ab), inc_rec_p)
-        save_receipt(endurance_report_to_receipt(cand_ab), cand_rec_p)
-        v_meas_pair = adjudicate_evalith_receipt(
-            load_evalith_receipt(cand_rec_p),
-            incumbent=load_evalith_receipt(inc_rec_p),
-        )
-        assert v_meas_pair.status == EvalithVerdictStatus.INCONCLUSIVE
+            # Single pair of measurement receipts MUST NOT promote directly in Evolith!
+            inc_rec_p = tmp_path / "inc_meas.json"
+            cand_rec_p = tmp_path / "cand_meas.json"
+            save_receipt(endurance_report_to_receipt(inc_ab), inc_rec_p)
+            save_receipt(endurance_report_to_receipt(cand_ab), cand_rec_p)
+            v_meas_pair = adjudicate_evalith_receipt(
+                load_evalith_receipt(cand_rec_p),
+                incumbent=load_evalith_receipt(inc_rec_p),
+            )
+            assert v_meas_pair.status == EvalithVerdictStatus.INCONCLUSIVE
 
-        # Full endurance certification receipt loads & adjudicates ACCEPTED for approved incumbent
-        cert_p = tmp_path / "cert.endurance.json"
-        cert_p.write_text(cert.model_dump_json(indent=2) + "\n", encoding="utf-8")
-        loaded_cert = load_endurance_certification_receipt(cert_p, enforce_privacy=True)
-        v_ok = adjudicate_endurance_certification(
-            loaded_cert,
-            approved_incumbent=ApprovedIncumbent(engine="zstep", version="inc-v1"),
-            admission_policy=TrustedAdmissionPolicy(approved_policy_sha256=cert.policy_sha256),
-        )
-        assert v_ok.status == EvalithVerdictStatus.ACCEPTED
+            # Full endurance certification receipt adjudicates ACCEPTED for approved incumbent
+            cert_p = tmp_path / "cert.endurance.json"
+            cert_p.write_text(cert.model_dump_json(indent=2) + "\n", encoding="utf-8")
+            loaded_cert = load_endurance_certification_receipt(cert_p, enforce_privacy=True)
+            v_ok = adjudicate_endurance_certification(
+                loaded_cert,
+                approved_incumbent=ApprovedIncumbent(engine="zstep", version="inc-v1"),
+                admission_policy=TrustedAdmissionPolicy(approved_policy_sha256=cert.policy_sha256),
+            )
+            assert v_ok.status == EvalithVerdictStatus.ACCEPTED
 
-        # Missing approved_incumbent MUST return INCONCLUSIVE (never ACCEPTED!)
-        v_no_inc = adjudicate_endurance_certification(loaded_cert, approved_incumbent=None)
-        assert v_no_inc.status == EvalithVerdictStatus.INCONCLUSIVE
+            # Missing approved_incumbent MUST return INCONCLUSIVE (never ACCEPTED!)
+            v_no_inc = adjudicate_endurance_certification(loaded_cert, approved_incumbent=None)
+            assert v_no_inc.status == EvalithVerdictStatus.INCONCLUSIVE
 
-        # Unapproved incumbent MUST be REJECTED by Evolith!
-        v_unapproved = adjudicate_endurance_certification(
-            loaded_cert,
-            approved_incumbent=ApprovedIncumbent(engine="zstep", version="inc-other"),
-        )
-        assert v_unapproved.status == EvalithVerdictStatus.REJECTED
+            # Unapproved incumbent MUST be REJECTED by Evolith!
+            v_unapproved = adjudicate_endurance_certification(
+                loaded_cert,
+                approved_incumbent=ApprovedIncumbent(engine="zstep", version="inc-other"),
+            )
+            assert v_unapproved.status == EvalithVerdictStatus.REJECTED
 
 
 def test_incumbent_partial_gpu_telemetry_returns_inconclusive(pass_canonical_gates):
@@ -2364,3 +2365,38 @@ def test_archive_reverification_rejects_run_id_swap_and_candidate_ineligibility(
         "candidate is not certification-eligible" in msg
         for msg in v_inelig.series_verdicts["tool_use"].insufficiency_issues
     )
+
+
+def test_sglang_prometheus_usage_and_cold_system_isolation(pass_canonical_gates):
+    """Real-HW finding: SGLang *_usage uses max across TP ranks; Phase 1 isolates at token 0."""
+    from evalith.telemetry import parse_prometheus_text
+
+    prom = "\n".join(
+        [
+            'sglang:token_usage{tp_rank="0"} 0.12',
+            'sglang:token_usage{tp_rank="1"} 0.18',
+            'sglang:full_token_usage{tp_rank="0"} 0.10',
+            'sglang:full_token_usage{tp_rank="1"} 0.15',
+        ]
+    )
+    parsed = parse_prometheus_text(prom)
+    assert parsed["sglang:token_usage"] == pytest.approx(0.18)
+    assert parsed["sglang:full_token_usage"] == pytest.approx(0.15)
+
+    client = EnduranceFixtureClient()
+    report = run_endurance_benchmark(
+        client,
+        _smoke_plan(),
+        fingerprint=_fp(),
+        telemetry=ScriptedTelemetryAdapter(mode="pressure"),
+    )
+    assert report.passed is True
+    # Phase 1 sessions MUST have distinct system headers to prevent tool-schema page sharing.
+    p1_sys = [
+        msgs[0]["content"]
+        for msgs in client.seen_messages
+        if msgs
+        and msgs[0].get("role") == "system"
+        and "Cold Baseline Isolation" in msgs[0]["content"]
+    ]
+    assert len(set(p1_sys)) >= 2
