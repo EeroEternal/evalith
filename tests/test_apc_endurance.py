@@ -2369,12 +2369,19 @@ def test_archive_reverification_rejects_run_id_swap_and_candidate_ineligibility(
 
 def test_sglang_prometheus_usage_and_cold_system_isolation(pass_canonical_gates):
     """Real-HW finding: zstep Wave 36A victim metrics & *_usage gauges parse cleanly."""
-    from evalith.telemetry import _DEFAULT_PROM_CANDIDATES, parse_prometheus_text
+    from evalith.telemetry import (
+        _DEFAULT_PROM_CANDIDATES,
+        TelemetrySnapshot,
+        compute_phase_telemetry_delta,
+        parse_prometheus_text,
+    )
 
     prom = "\n".join(
         [
             "zstep:prefix_cache_evictions_total 4188",
             "zstep:apc_evicted_unhit_leaves_total 236",
+            "zstep:apc_evicted_reused_leaves_total 3952",
+            "zstep:apc_evicted_soft_pinned_total 0",
             'sglang:token_usage{tp_rank="0"} 0.12',
             'sglang:token_usage{tp_rank="1"} 0.18',
             'sglang:full_token_usage{tp_rank="0"} 0.10',
@@ -2384,11 +2391,45 @@ def test_sglang_prometheus_usage_and_cold_system_isolation(pass_canonical_gates)
     parsed = parse_prometheus_text(prom)
     assert parsed["zstep:prefix_cache_evictions_total"] == 4188.0
     assert parsed["zstep:apc_evicted_unhit_leaves_total"] == 236.0
-    assert "zstep:apc_evicted_unhit_leaves_total" in (
+    # P1-1: unhit_leaves is a separate proxy/leaf counter and MUST NOT map to active_tail_evictions.
+    assert "zstep:apc_evicted_unhit_leaves_total" not in (
         _DEFAULT_PROM_CANDIDATES["active_tail_evictions_total"]
+    )
+    assert "zstep:apc_evicted_unhit_leaves_total" in (
+        _DEFAULT_PROM_CANDIDATES["unhit_leaf_evictions_total"]
+    )
+    assert "zstep:apc_evicted_reused_leaves_total" in (
+        _DEFAULT_PROM_CANDIDATES["reused_leaf_evictions_total"]
+    )
+    assert "zstep:apc_evicted_soft_pinned_total" in (
+        _DEFAULT_PROM_CANDIDATES["soft_pinned_evictions_total"]
     )
     assert parsed["sglang:token_usage"] == pytest.approx(0.18)
     assert parsed["sglang:full_token_usage"] == pytest.approx(0.15)
+
+    # P1-1 direct repro: ONLY unhit_leaf_evictions_total (0 -> 9) MUST NOT trigger active_tail!
+    s0 = TelemetrySnapshot(
+        phase="phase2_interleaved_long",
+        elapsed_s=0.0,
+        available=True,
+        source="prometheus",
+        unhit_leaf_evictions_total=0,
+    )
+    s1 = TelemetrySnapshot(
+        phase="phase2_interleaved_long",
+        elapsed_s=5.0,
+        available=True,
+        source="prometheus",
+        unhit_leaf_evictions_total=9,
+    )
+    delta = compute_phase_telemetry_delta("phase2_interleaved_long", [s0, s1])
+    assert delta.unhit_leaf_evictions is not None
+    assert delta.unhit_leaf_evictions.status == "available"
+    assert delta.unhit_leaf_evictions.delta == 9
+    assert delta.active_tail_evictions.status == "unavailable"
+    assert delta.eviction_attribution.active_tail_evictions_observed is False
+    assert delta.eviction_attribution.status == "unavailable"
+    assert "active_tail_evictions_total" not in delta.eviction_attribution.evidence_sources
 
     client = EnduranceFixtureClient()
     report = run_endurance_benchmark(

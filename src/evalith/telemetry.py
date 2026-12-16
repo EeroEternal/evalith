@@ -40,9 +40,22 @@ _DEFAULT_PROM_CANDIDATES: dict[str, tuple[str, ...]] = {
     "active_tail_evictions_total": (
         "zstep:apc_active_tail_evictions_total",
         "xengine:apc_active_tail_evictions_total",
+        "apc_active_tail_evictions_total",
+    ),
+    "unhit_leaf_evictions_total": (
         "zstep:apc_evicted_unhit_leaves_total",
         "xengine:apc_evicted_unhit_leaves_total",
-        "apc_active_tail_evictions_total",
+        "apc_evicted_unhit_leaves_total",
+    ),
+    "reused_leaf_evictions_total": (
+        "zstep:apc_evicted_reused_leaves_total",
+        "xengine:apc_evicted_reused_leaves_total",
+        "apc_evicted_reused_leaves_total",
+    ),
+    "soft_pinned_evictions_total": (
+        "zstep:apc_evicted_soft_pinned_total",
+        "xengine:apc_evicted_soft_pinned_total",
+        "apc_evicted_soft_pinned_total",
     ),
     "prefix_cache_queries_total": (
         "zstep:prefix_cache_queries_total",
@@ -97,6 +110,9 @@ _INT_COUNTER_FIELDS: tuple[str, ...] = (
     "kv_evictions_total",
     "checkpoint_reclaims_total",
     "active_tail_evictions_total",
+    "unhit_leaf_evictions_total",
+    "reused_leaf_evictions_total",
+    "soft_pinned_evictions_total",
     "prefix_cache_queries_total",
     "prefix_cache_hits_total",
     "preemptions_total",
@@ -117,6 +133,9 @@ class TelemetrySnapshot(BaseModel):
     kv_evictions_total: int | None = None
     checkpoint_reclaims_total: int | None = None
     active_tail_evictions_total: int | None = None
+    unhit_leaf_evictions_total: int | None = None
+    reused_leaf_evictions_total: int | None = None
+    soft_pinned_evictions_total: int | None = None
     prefix_cache_queries_total: int | None = None
     prefix_cache_hits_total: int | None = None
     preemptions_total: int | None = None
@@ -158,6 +177,9 @@ class PhaseTelemetryDelta(BaseModel):
     kv_evictions: CounterDelta
     checkpoint_reclaims: CounterDelta
     active_tail_evictions: CounterDelta
+    unhit_leaf_evictions: CounterDelta | None = None
+    reused_leaf_evictions: CounterDelta | None = None
+    soft_pinned_evictions: CounterDelta | None = None
     prefix_cache_queries: CounterDelta
     prefix_cache_hits: CounterDelta
     preemptions: CounterDelta
@@ -346,6 +368,9 @@ class PrometheusMetricsAdapter:
             kv_evictions_total=int_vals.get("kv_evictions_total"),
             checkpoint_reclaims_total=int_vals.get("checkpoint_reclaims_total"),
             active_tail_evictions_total=int_vals.get("active_tail_evictions_total"),
+            unhit_leaf_evictions_total=int_vals.get("unhit_leaf_evictions_total"),
+            reused_leaf_evictions_total=int_vals.get("reused_leaf_evictions_total"),
+            soft_pinned_evictions_total=int_vals.get("soft_pinned_evictions_total"),
             prefix_cache_queries_total=int_vals.get("prefix_cache_queries_total"),
             prefix_cache_hits_total=int_vals.get("prefix_cache_hits_total"),
             preemptions_total=int_vals.get("preemptions_total"),
@@ -418,6 +443,9 @@ class JsonTelemetryAdapter:
         kv_ev = _to_nonneg_int(data.get("kv_evictions_total"))
         cp_rec = _to_nonneg_int(data.get("checkpoint_reclaims_total"))
         tail_ev = _to_nonneg_int(data.get("active_tail_evictions_total"))
+        unhit_ev = _to_nonneg_int(data.get("unhit_leaf_evictions_total"))
+        reused_ev = _to_nonneg_int(data.get("reused_leaf_evictions_total"))
+        soft_ev = _to_nonneg_int(data.get("soft_pinned_evictions_total"))
         pc_q = _to_nonneg_int(data.get("prefix_cache_queries_total"))
         pc_h = _to_nonneg_int(data.get("prefix_cache_hits_total"))
         preempt = _to_nonneg_int(data.get("preemptions_total"))
@@ -429,8 +457,8 @@ class JsonTelemetryAdapter:
         any_found = any(
             v is not None
             for v in (
-                kv_ev, cp_rec, tail_ev, pc_q, pc_h, preempt,
-                cp_used, cp_cap, kv_perc, gpu_used, gpu_tot,
+                kv_ev, cp_rec, tail_ev, unhit_ev, reused_ev, soft_ev,
+                pc_q, pc_h, preempt, cp_used, cp_cap, kv_perc, gpu_used, gpu_tot,
             )
         )
         return TelemetrySnapshot(
@@ -442,6 +470,9 @@ class JsonTelemetryAdapter:
             kv_evictions_total=kv_ev,
             checkpoint_reclaims_total=cp_rec,
             active_tail_evictions_total=tail_ev,
+            unhit_leaf_evictions_total=unhit_ev,
+            reused_leaf_evictions_total=reused_ev,
+            soft_pinned_evictions_total=soft_ev,
             prefix_cache_queries_total=pc_q,
             prefix_cache_hits_total=pc_h,
             preemptions_total=preempt,
@@ -501,6 +532,9 @@ class CompositeTelemetryAdapter:
             kv_evictions_total=int_merged.get("kv_evictions_total"),
             checkpoint_reclaims_total=int_merged.get("checkpoint_reclaims_total"),
             active_tail_evictions_total=int_merged.get("active_tail_evictions_total"),
+            unhit_leaf_evictions_total=int_merged.get("unhit_leaf_evictions_total"),
+            reused_leaf_evictions_total=int_merged.get("reused_leaf_evictions_total"),
+            soft_pinned_evictions_total=int_merged.get("soft_pinned_evictions_total"),
             prefix_cache_queries_total=int_merged.get("prefix_cache_queries_total"),
             prefix_cache_hits_total=int_merged.get("prefix_cache_hits_total"),
             preemptions_total=int_merged.get("preemptions_total"),
@@ -568,11 +602,14 @@ def compute_phase_telemetry_delta(
     kv_ev = compute_counter_delta(samples, "kv_evictions_total")
     reclaim = compute_counter_delta(samples, "checkpoint_reclaims_total")
     active_tail = compute_counter_delta(samples, "active_tail_evictions_total")
+    unhit_leaf = compute_counter_delta(samples, "unhit_leaf_evictions_total")
+    reused_leaf = compute_counter_delta(samples, "reused_leaf_evictions_total")
+    soft_pinned = compute_counter_delta(samples, "soft_pinned_evictions_total")
     queries = compute_counter_delta(samples, "prefix_cache_queries_total")
     hits = compute_counter_delta(samples, "prefix_cache_hits_total")
     preemptions = compute_counter_delta(samples, "preemptions_total")
 
-    deltas = {
+    core_deltas = {
         "kv_evictions_total": kv_ev,
         "checkpoint_reclaims_total": reclaim,
         "active_tail_evictions_total": active_tail,
@@ -580,7 +617,13 @@ def compute_phase_telemetry_delta(
         "prefix_cache_hits_total": hits,
         "preemptions_total": preemptions,
     }
-    counter_resets = [name for name, d in deltas.items() if d.reset_detected]
+    all_deltas = {
+        **core_deltas,
+        "unhit_leaf_evictions_total": unhit_leaf,
+        "reused_leaf_evictions_total": reused_leaf,
+        "soft_pinned_evictions_total": soft_pinned,
+    }
+    counter_resets = [name for name, d in all_deltas.items() if d.reset_detected]
 
     eviction_deltas = (
         ("kv_evictions_total", kv_ev),
@@ -637,10 +680,10 @@ def compute_phase_telemetry_delta(
     gpu_used_vals = [s.gpu_memory_used_mb for s in samples if s.gpu_memory_used_mb is not None]
     gpu_tot_vals = [s.gpu_memory_total_mb for s in samples if s.gpu_memory_total_mb is not None]
 
-    any_avail = any(d.status == "available" for d in deltas.values()) or bool(
+    any_avail = any(d.status == "available" for d in all_deltas.values()) or bool(
         cp_used_vals or kv_perc_vals or gpu_used_vals
     )
-    all_avail = all(d.status == "available" for d in deltas.values())
+    all_avail = all(d.status == "available" for d in core_deltas.values())
     if counter_resets:
         telem_status: Literal["available", "partial", "unavailable", "counter_reset"] = (
             "counter_reset"
@@ -658,6 +701,9 @@ def compute_phase_telemetry_delta(
         kv_evictions=kv_ev,
         checkpoint_reclaims=reclaim,
         active_tail_evictions=active_tail,
+        unhit_leaf_evictions=unhit_leaf,
+        reused_leaf_evictions=reused_leaf,
+        soft_pinned_evictions=soft_pinned,
         prefix_cache_queries=queries,
         prefix_cache_hits=hits,
         preemptions=preemptions,
