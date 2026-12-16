@@ -20,9 +20,10 @@ Evalith serves as the trusted evaluator ("裁判") separated from inference opti
 - **Safe Remote Docker Overlay Sandbox**: `evalith sandbox-run` inspects running containers, allocates strictly free GPUs (never touching occupied cards), mounts candidate repo diffs `:ro`, isolates Triton/Torch caches from `:ro` model volumes, and guarantees cleanup in `try/finally`.
 - **Frozen `Receipt v1` & Sanitized PR Reports**: Persists append-only sanitized JSON receipts (`evalith.receipt.v1`), adjudicates Candidate vs Incumbent & Competitor under deterministic regression rules, and renders privacy-scrubbed Markdown comparison tables.
 
-## Long-context agent benchmark
+## Long-context agent & APC endurance benchmarks
 
-[Run `evalith long-agent`](docs/long-agent.md) to test long-context recall, streamed tool calls, multi-turn prefix reuse and task completion latency on an OpenAI-compatible endpoint.
+- [Run `evalith long-agent`](docs/long-agent.md) to test long-context recall, streamed tool calls, multi-turn prefix reuse and task completion latency on an OpenAI-compatible endpoint.
+- [Run `evalith endurance` & `evalith endurance-compare`](docs/apc-endurance.md) for the six-phase APC recovery and regression endurance benchmark (cold baseline, interleaved 64K sessions, shared-prefix leakage guard, delayed resume, midpoint fork vs isolated cold control, sustained endurance loop, Prometheus telemetry deltas, AB/BA comparison, and Evolith `Receipt v1` emission).
 
 ## Quickstart
 
@@ -103,6 +104,9 @@ evalith scrub-check baselines/
 - `src/evalith/deploy.py` — Safe remote Docker overlay sandbox with free-GPU detection and `try/finally` cleanup.
 - `src/evalith/compare.py` — Admission verdict engine (`TTFT / TPOT / ITL p99 / TPS`), telemetry sanity guard, append-only ledger, and privacy-scrubbed PR Markdown renderer.
 - `src/evalith/gdrive_sync.py` — Idempotent Google Drive full-archive sync (`evalith sync-gdrive`) with rate-limit retry and optional scrubbing.
+- `src/evalith/telemetry.py` — Pure-HTTP optional Prometheus/JSON telemetry adapters with per-phase counter deltas, reset detection, missing-as-unavailable guarantees, and direct-evidence eviction attribution.
+- `src/evalith/endurance.py` — Six-phase APC long-context agent endurance benchmark (`evalith endurance`), pre-flight KV/generation headroom checks, typed fixture tool validation, cross-session leakage & fork-vs-cold parity gates, and Evolith `ReceiptV1` conversion.
+- `src/evalith/endurance_compare.py` — Repeated AB/BA endurance comparison engine (`evalith endurance-compare`), independent cold vs warm tail reporting (`cold_faster_warm_tail_worse` trap detection), diagnostic-run certification block, and clean-start vs preloaded comparator.
 - `src/evalith/privacy.py` — RFC1918 IP, internal registry, credential, and host-path scrubber.
 - `baselines/` — Git-tracked, `scrub-check`-protected official baseline `ReceiptV1` artifacts and comparison reports. Full long-term archive lives in Google Drive (`evalith-archive`: https://drive.google.com/drive/folders/1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO).
 - `skills/evalith/SKILL.md` — Agent skill for standardized gain verification.

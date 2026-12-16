@@ -286,6 +286,9 @@ class ReceiptV1(BaseModel):
         default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
     )
     suite_id: str
+    receipt_kind: Literal["certification", "measurement", "diagnostic"] = "certification"
+    certification_eligible: bool = True
+    certification_block_reasons: list[str] = Field(default_factory=list)
     fingerprint: EngineFingerprint
     gates: GateSuiteResult
     scenarios: list[ScenarioMetrics] = Field(default_factory=list)

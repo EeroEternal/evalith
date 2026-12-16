@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from pathlib import Path
 from typing import Annotated
 
 import typer
+import yaml
 from rich.console import Console
 from rich.table import Table
 
@@ -24,6 +26,21 @@ from evalith.compare import (
     save_receipt,
 )
 from evalith.deploy import RemoteDockerSandbox, RemoteHostConfig
+from evalith.endurance import (
+    EndurancePlan,
+    builtin_endurance_profile,
+    endurance_report_to_receipt,
+    load_endurance_report,
+    run_endurance_benchmark,
+    save_endurance_report,
+)
+from evalith.endurance_compare import (
+    EnduranceComparisonPolicy,
+    PairedEnduranceRun,
+    certify_endurance_runs,
+    compare_endurance_runs,
+    render_endurance_comparison_markdown,
+)
 from evalith.funnel import run_multi_fidelity_funnel
 from evalith.gates import run_gate_suite
 from evalith.gdrive_sync import GDriveArchiveSync
@@ -47,6 +64,13 @@ from evalith.schema import (
     VerdictStatus,
 )
 from evalith.suites import list_builtin_suites, load_deploy_profile, load_suite
+from evalith.telemetry import (
+    CompositeTelemetryAdapter,
+    JsonTelemetryAdapter,
+    NullTelemetryAdapter,
+    PrometheusMetricsAdapter,
+    TelemetryAdapter,
+)
 
 app = typer.Typer(
     name="evalith",
@@ -302,6 +326,362 @@ def long_agent_cmd(
             f"(misses={stats['cache_miss_turns']}) | "
             f"{stats['completed_tasks_per_min']:.2f} tasks/min"
         )
+
+
+@app.command("endurance")
+def endurance_cmd(
+    output: Annotated[
+        Path, typer.Option("--output", help="New append-only JSON path for evalith.endurance.v1.")
+    ],
+    endpoint: Annotated[str, typer.Option("--endpoint", help="OpenAI-compatible base URL.")],
+    model: Annotated[str, typer.Option("--model", help="Served model ID.")],
+    profile: Annotated[
+        str,
+        typer.Option(
+            "--profile",
+            help=(
+                "Built-in endurance profile: smoke, endurance_64k_30m, endurance_64k_60m, "
+                "agent_4x48k, agent_4x64k, agent_4x74k_pressure, agent_shared_repo, "
+                "agent_cache_pollution."
+            ),
+        ),
+    ] = "smoke",
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional EndurancePlan YAML/JSON overriding --profile."),
+    ] = None,
+    series_mode: Annotated[
+        str | None,
+        typer.Option("--series-mode", help="Result series: tool_use, synthetic_replay, or both."),
+    ] = None,
+    cache_state: Annotated[
+        str | None,
+        typer.Option("--cache-state", help="Initial server cache state: clean_start or preloaded."),
+    ] = None,
+    diagnostic: Annotated[
+        bool | None,
+        typer.Option(
+            "--diagnostic/--no-diagnostic",
+            help="Mark run diagnostic-only (cannot certify a winner in AB/BA comparison).",
+        ),
+    ] = None,
+    target_context_tokens: Annotated[int | None, typer.Option("--target-context-tokens")] = None,
+    interleaved_sessions: Annotated[int | None, typer.Option("--interleaved-sessions")] = None,
+    shared_prefix_sessions: Annotated[int | None, typer.Option("--shared-prefix-sessions")] = None,
+    shared_prefix_tokens: Annotated[int | None, typer.Option("--shared-prefix-tokens")] = None,
+    turns_per_session: Annotated[int | None, typer.Option("--turns-per-session")] = None,
+    concurrency: Annotated[int | None, typer.Option("--concurrency")] = None,
+    duration_s: Annotated[float | None, typer.Option("--duration-s")] = None,
+    min_cycles: Annotated[int | None, typer.Option("--min-cycles")] = None,
+    max_cycles: Annotated[int | None, typer.Option("--max-cycles")] = None,
+    window_s: Annotated[float | None, typer.Option("--window-s")] = None,
+    max_tokens: Annotated[int | None, typer.Option("--max-tokens")] = None,
+    seed: Annotated[int | None, typer.Option("--seed")] = None,
+    ttft_slo_ms: Annotated[float | None, typer.Option("--ttft-slo-ms")] = None,
+    tpot_slo_ms: Annotated[float | None, typer.Option("--tpot-slo-ms")] = None,
+    max_model_len: Annotated[int | None, typer.Option("--max-model-len")] = None,
+    kv_cache_capacity_tokens: Annotated[
+        int | None, typer.Option("--kv-cache-capacity-tokens")
+    ] = None,
+    generation_headroom_tokens: Annotated[
+        int | None, typer.Option("--generation-headroom-tokens")
+    ] = None,
+    max_gpu_memory_mb: Annotated[float | None, typer.Option("--max-gpu-memory-mb")] = None,
+    enable_thinking: Annotated[
+        bool | None,
+        typer.Option("--enable-thinking/--no-enable-thinking"),
+    ] = None,
+    apc_mode: Annotated[str | None, typer.Option("--apc-mode")] = None,
+    min_warm_cache_hit_ratio: Annotated[
+        float | None, typer.Option("--min-warm-cache-hit-ratio")
+    ] = None,
+    cold_control_endpoint: Annotated[
+        str | None,
+        typer.Option(
+            "--cold-control-endpoint",
+            help=(
+                "Optional isolated cold endpoint for Phase 5 fork parity "
+                "(sends byte-exact fork messages without single-endpoint isolation framing)."
+            ),
+        ),
+    ] = None,
+    tested_patch: Annotated[
+        Path | None,
+        typer.Option("--tested-patch", exists=True, dir_okay=False, readable=True,
+                     help="Exact patch used to build the isolated endpoint. Only its digest is recorded."),
+    ] = None,
+    apc_eviction_policy: Annotated[
+        str | None, typer.Option("--apc-eviction-policy", help="Record the server policy, without changing it.")
+    ] = None,
+    skip_canonical_gates: Annotated[bool, typer.Option("--skip-canonical-gates")] = False,
+    allow_inferred_apc: Annotated[bool, typer.Option("--allow-inferred-apc")] = False,
+    metrics_url: Annotated[
+        str | None,
+        typer.Option(
+            "--metrics-url",
+            help="Optional Prometheus /metrics URL for engine eviction/reclaim counter deltas.",
+        ),
+    ] = None,
+    gpu_telemetry_url: Annotated[
+        str | None,
+        typer.Option(
+            "--gpu-telemetry-url",
+            help="Optional JSON telemetry URL providing gpu_memory_used_mb / gpu_memory_total_mb.",
+        ),
+    ] = None,
+    engine: Annotated[str, typer.Option("--engine")] = "zstep",
+    version: Annotated[str, typer.Option("--version")] = "dev",
+    hardware: Annotated[str, typer.Option("--hardware")] = "unknown",
+    tp_size: Annotated[int, typer.Option("--tp-size", min=1)] = 1,
+    save_receipt_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--save-receipt",
+            help="Output sanitized evalith.receipt.v1 JSON consumable by Evolith.",
+        ),
+    ] = None,
+    ledger_path: Annotated[
+        Path | None, typer.Option("--ledger", help="Optional append-only ReceiptV1 JSONL ledger.")
+    ] = None,
+    api_key: Annotated[str | None, typer.Option("--api-key", envvar="EVALITH_API_KEY")] = None,
+) -> None:
+    """Run the 6-phase APC long-context agent endurance benchmark and emit Evolith receipts."""
+    if output.exists():
+        raise typer.BadParameter("Use a new report path", param_hint="--output")
+    try:
+        if config is not None:
+            raw = config.read_text(encoding="utf-8")
+            if config.suffix.lower() in (".yaml", ".yml"):
+                parsed = yaml.safe_load(raw)
+            else:
+                parsed = json.loads(raw)
+            plan = EndurancePlan.model_validate(parsed)
+        else:
+            plan = builtin_endurance_profile(profile)
+
+        plan_updates: dict[str, object] = {}
+        for field_name, val in (
+            ("series_mode", series_mode),
+            ("cache_state", cache_state),
+            ("diagnostic_only", diagnostic),
+            ("target_context_tokens", target_context_tokens),
+            ("interleaved_sessions", interleaved_sessions),
+            ("shared_prefix_sessions", shared_prefix_sessions),
+            ("shared_prefix_tokens", shared_prefix_tokens),
+            ("turns_per_session", turns_per_session),
+            ("concurrency", concurrency),
+            ("endurance_duration_s", duration_s),
+            ("endurance_min_cycles", min_cycles),
+            ("endurance_max_cycles", max_cycles),
+            ("time_window_s", window_s),
+            ("max_tokens", max_tokens),
+            ("seed", seed),
+            ("enable_thinking", enable_thinking),
+            ("apc_mode", apc_mode),
+            ("min_warm_cache_hit_ratio", min_warm_cache_hit_ratio),
+        ):
+            if val is not None:
+                plan_updates[field_name] = val
+        if skip_canonical_gates:
+            plan_updates["run_canonical_gates"] = False
+
+        budget_updates: dict[str, object] = {}
+        for bfield, bval in (
+            ("ttft_slo_ms", ttft_slo_ms),
+            ("tpot_slo_ms", tpot_slo_ms),
+            ("max_model_len", max_model_len),
+            ("kv_cache_capacity_tokens", kv_cache_capacity_tokens),
+            ("generation_headroom_tokens", generation_headroom_tokens),
+            ("max_gpu_memory_mb", max_gpu_memory_mb),
+        ):
+            if bval is not None:
+                budget_updates[bfield] = bval
+        if budget_updates:
+            plan_updates["budgets"] = plan.budgets.model_copy(update=budget_updates)
+        if plan_updates:
+            plan = EndurancePlan.model_validate({**plan.model_dump(), **plan_updates})
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    client = OpenAIEndpointClient(
+        endpoint, model, api_key=api_key, timeout_s=plan.budgets.request_timeout_s
+    )
+    cold_client = (
+        OpenAIEndpointClient(
+            cold_control_endpoint,
+            model,
+            api_key=api_key,
+            timeout_s=plan.budgets.request_timeout_s,
+        )
+        if cold_control_endpoint
+        else None
+    )
+    adapters: list[TelemetryAdapter] = []
+    if metrics_url:
+        adapters.append(PrometheusMetricsAdapter(metrics_url, api_key=api_key))
+    if gpu_telemetry_url:
+        adapters.append(JsonTelemetryAdapter(gpu_telemetry_url, api_key=api_key))
+    telemetry: TelemetryAdapter = (
+        CompositeTelemetryAdapter(adapters) if len(adapters) > 1
+        else (adapters[0] if adapters else NullTelemetryAdapter())
+    )
+
+    flags: dict[str, str | int | float | bool] = {}
+    if tested_patch is not None:
+        patch = tested_patch.read_bytes()
+        if not patch.strip():
+            raise typer.BadParameter("Expected a nonempty patch", param_hint="--tested-patch")
+        flags["patch_sha256"] = hashlib.sha256(patch).hexdigest()
+    if apc_eviction_policy is not None:
+        flags["apc_eviction_policy"] = sanitize_text(apc_eviction_policy)
+    fp = EngineFingerprint(
+        engine=sanitize_text(engine),
+        version=sanitize_text(version),
+        model=sanitize_text(model),
+        hardware=sanitize_text(hardware),
+        tp_size=tp_size,
+        extra_flags=flags,
+    )
+    report = run_endurance_benchmark(
+        client,
+        plan,
+        fingerprint=fp,
+        telemetry=telemetry,
+        cold_control_client=cold_client,
+        allow_inferred_apc=allow_inferred_apc,
+    )
+    save_endurance_report(report, output)
+
+    if save_receipt_path is not None or ledger_path is not None:
+        receipt = endurance_report_to_receipt(report)
+        if save_receipt_path is not None:
+            save_receipt(receipt, save_receipt_path, ledger_path=ledger_path)
+        elif ledger_path is not None:
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            with ledger_path.open("a", encoding="utf-8") as fh:
+                fh.write(receipt.model_dump_json() + "\n")
+
+    for sname, sres in report.series.items():
+        console.print(
+            f"[cyan]{sname:16s}[/cyan] | passed={sres.passed} | "
+            f"cold TTFT p50={sres.overall_cold_ttft_ms.p50}ms | "
+            f"warm TTFT p50/p95/p99={sres.overall_warm_ttft_ms.p50}/"
+            f"{sres.overall_warm_ttft_ms.p95}/{sres.overall_warm_ttft_ms.p99}ms | "
+            f"goodput={sres.slo_goodput_ratio:.1%} "
+            f"({sres.slo_goodput_tasks_per_hour:.1f} tasks/hr) | "
+            f"unexercised={len(sres.pressure_evidence.unexercised_paths)}"
+        )
+
+    if not report.passed:
+        console.print(
+            "[red]Endurance benchmark failed required gates; performance admission blocked.[/red]"
+        )
+        raise typer.Exit(code=1)
+
+
+@app.command("endurance-compare")
+def endurance_compare_cmd(
+    candidate: Annotated[
+        list[Path],
+        typer.Option(
+            "--candidate",
+            help="Candidate evalith.endurance.v1 JSON path(s), paired in order.",
+        ),
+    ],
+    incumbent: Annotated[
+        list[Path],
+        typer.Option(
+            "--incumbent",
+            help="Incumbent evalith.endurance.v1 JSON path(s), paired in order.",
+        ),
+    ],
+    orders: Annotated[
+        str,
+        typer.Option(
+            "--orders",
+            help="Comma-separated AB/BA order tags matching pair count (e.g. AB,BA).",
+        ),
+    ] = "AB,BA",
+    min_pairs: Annotated[int, typer.Option("--min-pairs", min=1)] = 2,
+    require_ab_ba: Annotated[bool, typer.Option("--require-ab-ba/--no-require-ab-ba")] = True,
+    min_warm_samples: Annotated[int, typer.Option("--min-warm-samples", min=1)] = 20,
+    max_warm_p50_reg: Annotated[float, typer.Option("--max-warm-p50-reg")] = 5.0,
+    max_warm_p95_reg: Annotated[float, typer.Option("--max-warm-p95-reg")] = 10.0,
+    max_warm_p99_reg: Annotated[float, typer.Option("--max-warm-p99-reg")] = 15.0,
+    max_tpot_p95_reg: Annotated[float, typer.Option("--max-tpot-p95-reg")] = 5.0,
+    max_goodput_reg: Annotated[float, typer.Option("--max-goodput-reg")] = 3.0,
+    min_goodput_gain: Annotated[float, typer.Option("--min-goodput-gain")] = 1.0,
+    min_warm_ttft_improvement: Annotated[
+        float, typer.Option("--min-warm-ttft-improvement")
+    ] = 2.0,
+    max_gpu_memory_mb: Annotated[float | None, typer.Option("--max-gpu-memory-mb")] = None,
+    require_exercised_pressure: Annotated[
+        bool, typer.Option("--require-exercised-pressure")
+    ] = False,
+    json_out: Annotated[Path | None, typer.Option("--json-out")] = None,
+    cert_out: Annotated[
+        Path | None,
+        typer.Option(
+            "--cert-out",
+            help="Optional output path for evalith.endurance_certification.v1 JSON receipt.",
+        ),
+    ] = None,
+    markdown_out: Annotated[Path | None, typer.Option("--markdown-out")] = None,
+) -> None:
+    """Compare candidate vs incumbent endurance reports across repeated AB/BA pairs."""
+    if len(candidate) != len(incumbent) or not candidate:
+        raise typer.BadParameter(
+            "Provide equal non-zero counts of --candidate and --incumbent files."
+        )
+    parsed_orders: list[str] = [tok.strip().upper() for tok in orders.split(",") if tok.strip()]
+    if len(parsed_orders) != len(candidate) or any(o not in ("AB", "BA") for o in parsed_orders):
+        raise typer.BadParameter(
+            f"--orders must provide {len(candidate)} AB/BA entries (got {orders!r})."
+        )
+
+    pairs = [
+        PairedEnduranceRun(
+            order="AB" if order_tag == "AB" else "BA",
+            candidate=load_endurance_report(c_path),
+            incumbent=load_endurance_report(i_path),
+        )
+        for c_path, i_path, order_tag in zip(candidate, incumbent, parsed_orders, strict=True)
+    ]
+    policy = EnduranceComparisonPolicy(
+        min_ab_ba_pairs=min_pairs,
+        require_ab_ba_order=require_ab_ba,
+        min_warm_samples_per_run=min_warm_samples,
+        max_warm_ttft_p50_regression_pct=max_warm_p50_reg,
+        max_warm_ttft_p95_regression_pct=max_warm_p95_reg,
+        max_warm_ttft_p99_regression_pct=max_warm_p99_reg,
+        max_tpot_p95_regression_pct=max_tpot_p95_reg,
+        max_goodput_regression_pct=max_goodput_reg,
+        min_goodput_gain_pct=min_goodput_gain,
+        min_warm_ttft_improvement_pct=min_warm_ttft_improvement,
+        max_gpu_memory_mb=max_gpu_memory_mb,
+        require_exercised_pressure=require_exercised_pressure,
+    )
+    if cert_out is not None:
+        cert = certify_endurance_runs(pairs, policy=policy)
+        verdict = cert.verdict
+    else:
+        cert = None
+        verdict = compare_endurance_runs(pairs, policy=policy)
+    md = render_endurance_comparison_markdown(verdict)
+    console.print(md)
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(verdict.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    if cert_out is not None and cert is not None:
+        cert_out.parent.mkdir(parents=True, exist_ok=True)
+        cert_out.write_text(cert.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    if markdown_out is not None:
+        markdown_out.parent.mkdir(parents=True, exist_ok=True)
+        markdown_out.write_text(md, encoding="utf-8")
+    if verdict.status == VerdictStatus.REJECTED:
+        raise typer.Exit(code=1)
+    if verdict.status == VerdictStatus.INCONCLUSIVE:
+        raise typer.Exit(code=2)
 
 
 @app.command("agent-trace")
