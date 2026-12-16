@@ -1,0 +1,1173 @@
+"""Deterministic fixture, comparison, telemetry, and HTTP end-to-end tests for APC endurance."""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from typer.testing import CliRunner
+
+from evalith import endurance
+from evalith.cli import app
+from evalith.client import ChatCompletionResult
+from evalith.compare import load_receipt
+from evalith.endurance import (
+    PHASE_ORDER,
+    EnduranceBudgets,
+    EndurancePlan,
+    EnduranceReportV1,
+    builtin_endurance_profile,
+    check_endurance_headroom,
+    endurance_report_to_receipt,
+    run_endurance_benchmark,
+    save_endurance_report,
+)
+from evalith.endurance_compare import (
+    EnduranceComparisonPolicy,
+    PairedEnduranceRun,
+    compare_clean_start_vs_preloaded,
+    compare_endurance_runs,
+    render_endurance_comparison_markdown,
+)
+from evalith.privacy import find_privacy_violations
+from evalith.schema import EngineFingerprint, GateSuiteResult, VerdictStatus
+from evalith.telemetry import (
+    CompositeTelemetryAdapter,
+    JsonTelemetryAdapter,
+    NullTelemetryAdapter,
+    PrometheusMetricsAdapter,
+    TelemetrySnapshot,
+    compute_counter_delta,
+    compute_phase_telemetry_delta,
+)
+
+
+class ScriptedTelemetryAdapter:
+    """Deterministic telemetry adapter supporting normal increments, missing data, and resets."""
+
+    def __init__(self, *, mode: str = "pressure") -> None:
+        self.mode = mode
+        self.calls = 0
+
+    def collect(
+        self,
+        *,
+        phase: str,
+        elapsed_s: float,
+        window_index: int | None = None,
+    ) -> TelemetrySnapshot:
+        self.calls += 1
+        if self.mode == "missing":
+            return TelemetrySnapshot(
+                elapsed_s=elapsed_s,
+                phase=phase,
+                window_index=window_index,
+                available=False,
+                source="prometheus",
+                error="URLError",
+            )
+        if self.mode == "zero_pressure":
+            return TelemetrySnapshot(
+                elapsed_s=elapsed_s,
+                phase=phase,
+                window_index=window_index,
+                available=True,
+                source="prometheus",
+                kv_evictions_total=0,
+                checkpoint_reclaims_total=0,
+                active_tail_evictions_total=0,
+                prefix_cache_queries_total=self.calls * 1000,
+                prefix_cache_hits_total=self.calls * 900,
+                preemptions_total=0,
+                checkpoints_used=12,
+                checkpoints_capacity=255,
+                kv_cache_usage_perc=0.25,
+                gpu_memory_used_mb=14000.0,
+                gpu_memory_total_mb=32768.0,
+            )
+        if self.mode == "counter_reset":
+            # Counter drops mid-phase!
+            val = 120 if self.calls % 2 == 1 else 5
+            return TelemetrySnapshot(
+                elapsed_s=elapsed_s,
+                phase=phase,
+                window_index=window_index,
+                available=True,
+                source="prometheus",
+                kv_evictions_total=val,
+                checkpoint_reclaims_total=val,
+                active_tail_evictions_total=0,
+                prefix_cache_queries_total=self.calls * 500,
+                prefix_cache_hits_total=self.calls * 400,
+                preemptions_total=0,
+                checkpoints_used=100,
+                checkpoints_capacity=255,
+                kv_cache_usage_perc=0.60,
+                gpu_memory_used_mb=20000.0,
+                gpu_memory_total_mb=32768.0,
+            )
+        if self.mode == "oom_budget":
+            return TelemetrySnapshot(
+                elapsed_s=elapsed_s,
+                phase=phase,
+                window_index=window_index,
+                available=True,
+                source="prometheus",
+                kv_evictions_total=self.calls * 4,
+                checkpoint_reclaims_total=self.calls * 2,
+                active_tail_evictions_total=0,
+                prefix_cache_queries_total=self.calls * 2000,
+                prefix_cache_hits_total=self.calls * 1600,
+                preemptions_total=0,
+                checkpoints_used=255,
+                checkpoints_capacity=255,
+                kv_cache_usage_perc=0.92,
+                gpu_memory_used_mb=31500.0,
+                gpu_memory_total_mb=32768.0,
+            )
+        # Default "pressure" mode: monotonic increments with checkpoint reclaim & eviction evidence.
+        return TelemetrySnapshot(
+            elapsed_s=elapsed_s,
+            phase=phase,
+            window_index=window_index,
+            available=True,
+            source="prometheus",
+            kv_evictions_total=self.calls * 10,
+            checkpoint_reclaims_total=self.calls * 6,
+            active_tail_evictions_total=self.calls,
+            prefix_cache_queries_total=self.calls * 4000,
+            prefix_cache_hits_total=self.calls * 3200,
+            preemptions_total=0,
+            checkpoints_used=min(255, 180 + self.calls * 10),
+            checkpoints_capacity=255,
+            kv_cache_usage_perc=0.88,
+            gpu_memory_used_mb=24500.0,
+            gpu_memory_total_mb=32768.0,
+        )
+
+
+class EnduranceFixtureClient:
+    """Deterministic OpenAI-compatible client stub supporting all 6 phases & fault injection."""
+
+    model = "fixture-model"
+
+    def __init__(
+        self,
+        *,
+        fault: str = "",
+        cold_ttft_ms: float = 200.0,
+        warm_ttft_ms: float = 25.0,
+        tpot_ms: float = 8.0,
+    ) -> None:
+        self.fault = fault
+        self.cold_ttft_ms = cold_ttft_ms
+        self.warm_ttft_ms = warm_ttft_ms
+        self.tpot_ms = tpot_ms
+        self.seen_phases: list[str] = []
+        self.call_seq = 0
+        self.seen_secrets: list[str] = []
+        self.seen_shared_prefixes: set[str] = set()
+
+    def check_health(self, *, timeout_s: float = 5.0) -> bool:
+        return True
+
+    def chat_completion(self, prompt: str, **kwargs):
+        return SimpleNamespace(ok=True, prompt_tokens=1024)
+
+    def probe_prompt_tokens(self, messages, **kwargs) -> int:
+        return 260
+
+    def chat_completion_messages(
+        self,
+        messages: list[dict],
+        *,
+        max_tokens: int,
+        temperature: float = 0.0,
+        stream: bool = True,
+        tools: list[dict] | None = None,
+        enable_thinking: bool | None = None,
+        extra_headers: dict[str, str] | None = None,
+        **kwargs,
+    ) -> ChatCompletionResult:
+        self.call_seq += 1
+        phase = (extra_headers or {}).get("x-evalith-phase", "")
+        self.seen_phases.append(phase)
+        branch_id = (extra_headers or {}).get("x-agent-branch-id", "")
+
+        # Extract PRIVATE_FACT, NAMESPACE, START_KEY from the user archive message.
+        user_texts = [str(m.get("content") or "") for m in messages if m.get("role") == "user"]
+        first_user = user_texts[0] if user_texts else ""
+        fact_m = re.search(r"PRIVATE_FACT = (\d{6})", first_user)
+        ns_m = re.search(r"NAMESPACE = ([A-Za-z0-9_]+)", first_user)
+        key_m = re.search(r"START_KEY = ([A-Za-z0-9_]+)", first_user)
+        fact = fact_m.group(1) if fact_m else "000000"
+        ns = ns_m.group(1) if ns_m else "default_ns"
+        start_key = key_m.group(1) if key_m else "K0"
+        if fact != "000000" and fact not in self.seen_secrets:
+            self.seen_secrets.append(fact)
+
+        shared_m = re.search(r"Shared Repository Archive ([^\s.]+)", first_user)
+        shared_tag = shared_m.group(1) if shared_m else None
+        shared_warm = shared_tag is not None and shared_tag in self.seen_shared_prefixes
+        if shared_tag is not None:
+            self.seen_shared_prefixes.add(shared_tag)
+
+        is_cold = (len(messages) == 1 and not shared_warm) or phase == "cold_control_fork_parity"
+        prompt_tokens = sum(max(16, len(str(m.get("content") or "").split())) for m in messages)
+        cached_tokens = 0 if is_cold else max(0, prompt_tokens - 128)
+        if phase == "phase1_cold_baseline" and self.fault == "cold_unexpected_cache":
+            cached_tokens = prompt_tokens - 16
+
+        base = ChatCompletionResult(
+            ok=True,
+            status_code=200,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            completion_tokens=16,
+            ttft_ms=self.cold_ttft_ms if is_cold else self.warm_ttft_ms,
+            tpot_ms=self.tpot_ms,
+            itl_ms=[self.tpot_ms, self.tpot_ms * 1.2],
+            wall_s=(self.cold_ttft_ms if is_cold else self.warm_ttft_ms) / 1000.0 + 0.08,
+            stream_done=True,
+            reported_usage=True,
+            reported_cache=True,
+        )
+
+        # Fault injections for partial runs / timeouts
+        if self.fault == "partial_http_500" and phase == "phase4_delayed_resume":
+            return replace(base, ok=False, status_code=500, error="HTTP 500: internal server error")
+        if self.fault == "timeout" and phase == "phase4_delayed_resume":
+            return replace(base, ok=False, status_code=0, error="timed out waiting for stream")
+
+        # Synthetic replay mode (no tools)
+        if tools is None:
+            content = f"Confirmed PRIVATE_FACT {fact}."
+            if (
+                self.fault == "cross_session_leakage"
+                and phase == "phase3_shared_prefix"
+                and len(self.seen_secrets) >= 2
+            ):
+                content = f"Confirmed {fact} leaked={self.seen_secrets[0]}"
+            return replace(base, finish_reason="stop", content=content)
+
+        # Tool-use mode: determine if this is a fork branch or standard lookup chain.
+        fork_prompt = next((t for t in reversed(user_texts) if "Midpoint Fork" in t), None)
+        last_msg = messages[-1]
+
+        if fork_prompt is not None:
+            branch_m = re.search(r"branch=([A-Za-z0-9_]+)", fork_prompt)
+            fork_branch = branch_m.group(1) if branch_m else "fork_branch"
+            if last_msg.get("role") == "tool":
+                payload = json.loads(last_msg["content"])
+                if "fork_resolution" in payload:
+                    ans = f"{fact}:{payload['fork_resolution']}"
+                    if self.fault == "fork_corruption" and phase != "cold_control_fork_parity":
+                        ans = f"{fact}:999999"
+                    return replace(base, finish_reason="stop", content=ans)
+                next_step = int(payload["next_step"])
+            else:
+                next_step = 1
+            args: dict[str, object] = {"branch": fork_branch, "step": next_step}
+            if self.fault == "malformed_tool_bool_as_int":
+                args = {"branch": fork_branch, "step": True}
+            call = {
+                "id": f"call-{self.call_seq}",
+                "type": "function",
+                "function": {"name": "verify_checkpoint", "arguments": json.dumps(args)},
+            }
+            return replace(base, finish_reason="tool_calls", tool_calls=[call])
+
+        # Standard lookup_fact session (Phase 1, 2, 3, 4, or Phase 5 original branch resume)
+        if last_msg.get("role") == "tool":
+            payload = json.loads(last_msg["content"])
+            if "resolution" in payload:
+                ans = f"{fact}:{payload['resolution']}"
+                if (
+                    self.fault == "cross_session_leakage"
+                    and phase == "phase3_shared_prefix"
+                    and len(self.seen_secrets) >= 2
+                ):
+                    other = next(s for s in self.seen_secrets if s != fact)
+                    ans = f"{fact}:{payload['resolution']} leak {other}"
+                if (
+                    self.fault == "original_tail_corruption"
+                    and phase == "phase5_midpoint_fork"
+                    and ":fork:" not in branch_id
+                ):
+                    ans = f"{fact}:000000"
+                return replace(base, finish_reason="stop", content=ans)
+            next_key = payload["next_key"]
+        else:
+            next_key = start_key
+
+        call_id = f"call-{self.call_seq}"
+        tool_name = "lookup_fact"
+        arg_str = json.dumps({"key": next_key, "namespace": ns})
+
+        if self.fault == "malformed_tool_json" and self.call_seq == 1:
+            arg_str = '{"key": "broken'
+        elif self.fault == "malformed_tool_name" and self.call_seq == 1:
+            tool_name = "wrong_tool"
+        elif self.fault == "malformed_tool_type" and self.call_seq == 1:
+            arg_str = json.dumps({"key": 12345, "namespace": ns})
+        elif self.fault == "duplicate_call_id":
+            call_id = "dup-call-id"
+        elif self.fault == "truncated_stream" and self.call_seq == 1:
+            return replace(base, stream_done=False, finish_reason="tool_calls", tool_calls=[])
+
+        call = {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": tool_name, "arguments": arg_str},
+        }
+        return replace(base, finish_reason="tool_calls", tool_calls=[call])
+
+
+def _smoke_plan(**overrides) -> EndurancePlan:
+    base = builtin_endurance_profile("smoke")
+    data = base.model_dump()
+    data.update(
+        {
+            "cold_baseline_sessions": 2,
+            "cold_baseline_tokens": 512,
+            "interleaved_sessions": 4,
+            "target_context_tokens": 1024,
+            "turns_per_session": 2,
+            "shared_prefix_sessions": 4,
+            "shared_prefix_tokens": 512,
+            "shared_suffix_tokens": 128,
+            "resume_turns": 1,
+            "fork_hops": 2,
+            "tool_result_tokens": 64,
+            "concurrency": 1,
+            "endurance_duration_s": 0.0,
+            "endurance_min_cycles": 1,
+            "endurance_max_cycles": 1,
+            "time_window_s": 0.05,
+        }
+    )
+    data.update(overrides)
+    return EndurancePlan.model_validate(data)
+
+
+def _fp(version: str = "v1.0.0", engine: str = "zstep") -> EngineFingerprint:
+    return EngineFingerprint(
+        engine=engine,
+        version=version,
+        model="fixture-model",
+        hardware="sm120-8x5090",
+        tp_size=8,
+    )
+
+
+@pytest.fixture
+def pass_canonical_gates(monkeypatch):
+    monkeypatch.setattr(
+        endurance,
+        "run_gate_suite",
+        lambda *a, **kw: GateSuiteResult(passed=True, cases=[], failed_case_ids=[]),
+    )
+
+
+# =============================================================================
+# 1. Six-Phase Execution, Separate Series, Cold Control Ordering & Telemetry
+# =============================================================================
+
+
+def test_six_phases_both_series_kept_separate_and_cold_control_runs_last(pass_canonical_gates):
+    client = EnduranceFixtureClient()
+    plan = _smoke_plan(series_mode="both")
+    report = run_endurance_benchmark(
+        client,
+        plan,
+        fingerprint=_fp(),
+        telemetry=ScriptedTelemetryAdapter(mode="pressure"),
+    )
+    assert report.passed
+    assert report.manifest.never_reset_service is True
+    assert set(report.series.keys()) == {"tool_use", "synthetic_replay"}
+
+    for sname in ("tool_use", "synthetic_replay"):
+        ser = report.series[sname]
+        assert ser.passed
+        assert not ser.partial_run
+        assert list(ser.phases.keys()) == list(PHASE_ORDER)
+        assert ser.cold_control_metrics is not None
+        assert ser.estimated_recomputation.label == "client_estimate_not_engine_counter"
+        assert ser.pressure_evidence.pressure_observed is True
+        assert ser.pressure_evidence.post_reclaim_continuation_observed is True
+        assert ser.pressure_evidence.fork_vs_cold_parity_verified is True
+        assert ser.pressure_evidence.original_tail_recovery_verified is True
+        assert ser.pressure_evidence.unexercised_paths == []
+
+        # Cold controls MUST run strictly after phase6_endurance_loop
+        # so they never evict measured turns.
+        measured_indices = [
+            i for i, t in enumerate(ser.traces) if t.phase == "phase6_endurance_loop"
+        ]
+        cold_ctrl_indices = [
+            i for i, t in enumerate(ser.traces) if t.is_cold_control
+        ]
+        assert measured_indices and cold_ctrl_indices
+        assert min(cold_ctrl_indices) > max(measured_indices)
+
+
+def test_zero_pressure_explicitly_flags_unexercised_paths(pass_canonical_gates):
+    client = EnduranceFixtureClient()
+    report = run_endurance_benchmark(
+        client,
+        _smoke_plan(),
+        fingerprint=_fp(),
+        telemetry=ScriptedTelemetryAdapter(mode="zero_pressure"),
+    )
+    assert report.passed
+    pe = report.series["tool_use"].pressure_evidence
+    assert pe.pressure_observed is False
+    assert pe.post_reclaim_continuation_observed is False
+    assert pe.fork_vs_cold_parity_verified is True
+    assert pe.original_tail_recovery_verified is True
+    assert "kv_eviction_unexercised" in pe.unexercised_paths
+    assert "checkpoint_reclaim_unexercised" in pe.unexercised_paths
+    assert "post_reclaim_continuation_unexercised" in pe.unexercised_paths
+
+
+# =============================================================================
+# 2. Deterministic Failure Fixtures (AC 2): Malformed Tools, Cross-Session
+#    Leakage, Fork Corruption, Missing Counters, Counter Resets, Partial Runs
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("fault", "expected_failed_gate"),
+    [
+        ("malformed_tool_json", "tool_call_validity"),
+        ("malformed_tool_name", "tool_call_validity"),
+        ("malformed_tool_type", "tool_call_validity"),
+        ("malformed_tool_bool_as_int", "tool_call_validity"),
+        ("duplicate_call_id", "tool_call_validity"),
+        ("truncated_stream", "tool_call_validity"),
+        ("cross_session_leakage", "cross_session_isolation"),
+        ("fork_corruption", "fork_vs_cold_parity"),
+        ("original_tail_corruption", "original_tail_recovery"),
+        ("partial_http_500", "run_completeness"),
+        ("timeout", "run_completeness"),
+        ("cold_unexpected_cache", "phase1_cold_cache_evidence"),
+    ],
+)
+def test_deterministic_failure_fixtures_fail_required_gates(
+    pass_canonical_gates,
+    fault: str,
+    expected_failed_gate: str,
+):
+    client = EnduranceFixtureClient(fault=fault)
+    report = run_endurance_benchmark(
+        client,
+        _smoke_plan(),
+        fingerprint=_fp(),
+        telemetry=ScriptedTelemetryAdapter(mode="pressure"),
+    )
+    assert not report.passed
+    assert not report.endurance_gates.passed
+    assert expected_failed_gate in report.endurance_gates.failed_case_ids
+
+    # Converted Evolith ReceiptV1 MUST also fail gates and block performance admission!
+    receipt = endurance_report_to_receipt(report)
+    assert not receipt.gates.passed
+    assert expected_failed_gate in receipt.gates.failed_case_ids
+
+
+def test_missing_counters_reported_unavailable_never_zero(pass_canonical_gates):
+    client = EnduranceFixtureClient()
+    report = run_endurance_benchmark(
+        client,
+        _smoke_plan(),
+        fingerprint=_fp(),
+        telemetry=ScriptedTelemetryAdapter(mode="missing"),
+    )
+    ser = report.series["tool_use"]
+    for pm in ser.phases.values():
+        assert pm.telemetry is not None
+        assert pm.telemetry.telemetry_status == "unavailable"
+        assert pm.telemetry.kv_evictions.status == "unavailable"
+        assert pm.telemetry.kv_evictions.delta is None
+        assert pm.telemetry.checkpoint_reclaims.delta is None
+        assert pm.telemetry.active_tail_evictions.delta is None
+        assert pm.telemetry.peak_gpu_memory_used_mb is None
+        assert pm.telemetry.eviction_attribution.status == "unavailable"
+    assert "engine_telemetry_unavailable" in ser.pressure_evidence.unexercised_paths
+    assert ser.pressure_evidence.pressure_observed is False
+
+
+def test_counter_reset_detected_and_delta_withheld(pass_canonical_gates):
+    client = EnduranceFixtureClient()
+    report = run_endurance_benchmark(
+        client,
+        _smoke_plan(),
+        fingerprint=_fp(),
+        telemetry=ScriptedTelemetryAdapter(mode="counter_reset"),
+    )
+    ser = report.series["tool_use"]
+    reset_phases = [
+        pm
+        for pm in ser.phases.values()
+        if pm.telemetry is not None and pm.telemetry.telemetry_status == "counter_reset"
+    ]
+    assert reset_phases
+    for pm in reset_phases:
+        assert pm.telemetry is not None
+        assert pm.telemetry.kv_evictions.status == "counter_reset"
+        assert pm.telemetry.kv_evictions.reset_detected is True
+        assert pm.telemetry.kv_evictions.delta is None
+        assert pm.telemetry.eviction_attribution.status == "counter_reset"
+    assert ser.pressure_evidence.counter_resets_detected
+    assert "counter_reset_invalidated_telemetry" in ser.pressure_evidence.unexercised_paths
+
+
+def test_preflight_headroom_blocks_oversized_plan_before_traffic(pass_canonical_gates):
+    plan = _smoke_plan(
+        target_context_tokens=65536,
+        interleaved_sessions=4,
+        concurrency=4,
+        budgets=EnduranceBudgets(
+            max_model_len=32768,
+            kv_cache_capacity_tokens=100000,
+            generation_headroom_tokens=2048,
+        ),
+    )
+    headroom = check_endurance_headroom(plan)
+    assert not headroom.passed
+    assert any("insufficient_generation_headroom" in r for r in headroom.reasons)
+    assert any("insufficient_kv_headroom" in r for r in headroom.reasons)
+
+    client = EnduranceFixtureClient()
+    report = run_endurance_benchmark(client, plan, fingerprint=_fp())
+    assert not report.passed
+    assert "preflight_headroom" in report.endurance_gates.failed_case_ids
+    assert client.seen_phases == []
+
+
+def test_gpu_memory_budget_violation_fails_resource_gate(pass_canonical_gates):
+    plan = _smoke_plan(budgets=EnduranceBudgets(max_gpu_memory_mb=28000.0))
+    report = run_endurance_benchmark(
+        EnduranceFixtureClient(),
+        plan,
+        fingerprint=_fp(),
+        telemetry=ScriptedTelemetryAdapter(mode="oom_budget"),
+    )
+    assert not report.passed
+    assert "resource_budget" in report.endurance_gates.failed_case_ids
+
+
+# =============================================================================
+# 3. Comparison Fixtures (AC 3): Faster Cold TTFT + Worse Warm Tails, AB/BA,
+#    Inconclusive, Diagnostic Guard, Clean-Start vs Preloaded
+# =============================================================================
+
+
+def _make_run(
+    pass_canonical_gates,
+    *,
+    cold_ttft_ms: float,
+    warm_ttft_ms: float,
+    tpot_ms: float = 8.0,
+    version: str = "v1",
+    diagnostic_only: bool = False,
+    cache_state: str = "clean_start",
+    seed: int = 42,
+    fault: str = "",
+    telemetry_mode: str = "pressure",
+) -> EnduranceReportV1:
+    plan = _smoke_plan(
+        diagnostic_only=diagnostic_only,
+        cache_state=cache_state,
+        seed=seed,
+    )
+    client = EnduranceFixtureClient(
+        fault=fault,
+        cold_ttft_ms=cold_ttft_ms,
+        warm_ttft_ms=warm_ttft_ms,
+        tpot_ms=tpot_ms,
+    )
+    report = run_endurance_benchmark(
+        client,
+        plan,
+        fingerprint=_fp(version=version),
+        telemetry=ScriptedTelemetryAdapter(mode=telemetry_mode),
+    )
+    # Normalize wall-clock-derived throughput/task-completion from deterministic simulated
+    # request wall_s so microsecond Python GC jitter never flakes comparison assertions.
+    for ser in report.series.values():
+        sim_wall = max(0.1, sum(t.wall_s for t in ser.traces if not t.is_cold_control))
+        ser.wall_s = round(sim_wall, 3)
+        ser.successful_tasks_per_hour = round(
+            3600.0 * ser.sample_counts.completed_tasks / sim_wall, 2
+        )
+        ser.slo_goodput_tasks_per_hour = round(
+            ser.successful_tasks_per_hour * ser.slo_goodput_ratio, 2
+        )
+        ser.overall_task_completion_s = ser.overall_task_completion_s.model_copy(
+            update={
+                "p50": round(warm_ttft_ms / 1000.0 + 0.1, 3),
+                "p95": round(warm_ttft_ms / 1000.0 + 0.15, 3),
+                "p99": round(warm_ttft_ms / 1000.0 + 0.2, 3),
+                "mean": round(warm_ttft_ms / 1000.0 + 0.12, 3),
+            }
+        )
+        for pname, pm in ser.phases.items():
+            p_wall = max(0.05, sum(t.wall_s for t in ser.traces if t.phase == pname))
+            pm.wall_s = round(p_wall, 3)
+            pm.successful_tasks_per_hour = round(
+                3600.0 * pm.sample_counts.completed_tasks / p_wall, 2
+            )
+            pm.slo_goodput_tasks_per_hour = round(
+                pm.successful_tasks_per_hour * pm.slo_goodput_ratio, 2
+            )
+    return report
+
+
+def test_comparison_catches_faster_cold_ttft_with_worse_warm_tails(pass_canonical_gates):
+    inc_ab = _make_run(pass_canonical_gates, cold_ttft_ms=400.0, warm_ttft_ms=50.0, version="inc")
+    inc_ba = _make_run(pass_canonical_gates, cold_ttft_ms=400.0, warm_ttft_ms=50.0, version="inc")
+    # Candidate is 20% faster on cold TTFT (320ms vs 400ms),
+    # but 40% slower on warm TTFT (70ms vs 50ms).
+    cand_ab = _make_run(pass_canonical_gates, cold_ttft_ms=320.0, warm_ttft_ms=70.0, version="cand")
+    cand_ba = _make_run(pass_canonical_gates, cold_ttft_ms=320.0, warm_ttft_ms=70.0, version="cand")
+
+    verdict = compare_endurance_runs(
+        [
+            PairedEnduranceRun(order="AB", candidate=cand_ab, incumbent=inc_ab),
+            PairedEnduranceRun(order="BA", candidate=cand_ba, incumbent=inc_ba),
+        ],
+        policy=EnduranceComparisonPolicy(min_warm_samples_per_run=5),
+    )
+    assert verdict.status == VerdictStatus.REJECTED
+    sv = verdict.series_verdicts["tool_use"]
+    assert sv.cold_faster_warm_tail_worse is True
+    assert sv.cold_ttft.delta_p50_pct is not None and sv.cold_ttft.delta_p50_pct < -15.0
+    assert sv.warm_ttft.delta_p95_pct is not None and sv.warm_ttft.delta_p95_pct > 25.0
+    assert sv.warm_ttft.delta_p99_pct is not None and sv.warm_ttft.delta_p99_pct > 25.0
+
+    md = render_endurance_comparison_markdown(verdict)
+    assert "**Cold TTFT**" in md
+    assert "**Warm TTFT**" in md
+    assert "cold_faster_warm_tail_worse" in md
+
+
+def test_comparison_accepts_matched_ab_ba_warm_improvement(pass_canonical_gates):
+    inc_ab = _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc")
+    inc_ba = _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc")
+    cand_ab = _make_run(pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=60.0, version="cand")
+    cand_ba = _make_run(pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=60.0, version="cand")
+
+    verdict = compare_endurance_runs(
+        [
+            PairedEnduranceRun(order="AB", candidate=cand_ab, incumbent=inc_ab),
+            PairedEnduranceRun(order="BA", candidate=cand_ba, incumbent=inc_ba),
+        ],
+        policy=EnduranceComparisonPolicy(min_warm_samples_per_run=5),
+    )
+    assert verdict.status == VerdictStatus.ACCEPTED
+    sv = verdict.series_verdicts["tool_use"]
+    assert sv.cold_faster_warm_tail_worse is False
+    assert sv.warm_ttft.delta_p50_pct == pytest.approx(-25.0)
+
+
+def test_diagnostic_runs_can_never_certify_accepted(pass_canonical_gates):
+    inc_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, diagnostic_only=True
+    )
+    inc_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, diagnostic_only=True
+    )
+    cand_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=290.0, warm_ttft_ms=55.0, diagnostic_only=True
+    )
+    cand_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=290.0, warm_ttft_ms=55.0, diagnostic_only=True
+    )
+
+    verdict = compare_endurance_runs(
+        [
+            PairedEnduranceRun(order="AB", candidate=cand_ab, incumbent=inc_ab),
+            PairedEnduranceRun(order="BA", candidate=cand_ba, incumbent=inc_ba),
+        ],
+        policy=EnduranceComparisonPolicy(min_warm_samples_per_run=5),
+    )
+    assert verdict.status == VerdictStatus.INCONCLUSIVE
+    assert verdict.series_verdicts["tool_use"].diagnostic_blocked is True
+
+
+def test_comparison_marks_insufficient_or_incompatible_inconclusive(pass_canonical_gates):
+    inc = _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, seed=42)
+    cand = _make_run(pass_canonical_gates, cold_ttft_ms=290.0, warm_ttft_ms=60.0, seed=42)
+    # Single pair -> insufficient pairs & unbalanced order -> INCONCLUSIVE
+    v_small = compare_endurance_runs(
+        [PairedEnduranceRun(order="AB", candidate=cand, incumbent=inc)],
+        policy=EnduranceComparisonPolicy(min_ab_ba_pairs=2, min_warm_samples_per_run=5),
+    )
+    assert v_small.status == VerdictStatus.INCONCLUSIVE
+    assert v_small.series_verdicts["tool_use"].insufficiency_issues
+
+    # Mismatched seed -> incompatible evidence -> INCONCLUSIVE
+    cand_diff_seed = _make_run(pass_canonical_gates, cold_ttft_ms=290.0, warm_ttft_ms=60.0, seed=99)
+    v_incompat = compare_endurance_runs(
+        [
+            PairedEnduranceRun(order="AB", candidate=cand_diff_seed, incumbent=inc),
+            PairedEnduranceRun(order="BA", candidate=cand_diff_seed, incumbent=inc),
+        ],
+        policy=EnduranceComparisonPolicy(min_warm_samples_per_run=5),
+    )
+    assert v_incompat.status == VerdictStatus.INCONCLUSIVE
+    assert v_incompat.series_verdicts["tool_use"].compatibility_issues
+
+
+def test_comparison_blocks_candidate_with_gate_failure(pass_canonical_gates):
+    inc = _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0)
+    cand_bad = _make_run(
+        pass_canonical_gates,
+        cold_ttft_ms=100.0,
+        warm_ttft_ms=20.0,
+        fault="cross_session_leakage",
+    )
+    verdict = compare_endurance_runs(
+        [
+            PairedEnduranceRun(order="AB", candidate=cand_bad, incumbent=inc),
+            PairedEnduranceRun(order="BA", candidate=cand_bad, incumbent=inc),
+        ],
+        policy=EnduranceComparisonPolicy(min_warm_samples_per_run=5),
+    )
+    assert verdict.status == VerdictStatus.REJECTED
+    assert verdict.series_verdicts["tool_use"].gate_or_resource_failures
+
+
+def test_clean_start_vs_preloaded_matched_schedule(pass_canonical_gates):
+    clean = _make_run(
+        pass_canonical_gates,
+        cold_ttft_ms=300.0,
+        warm_ttft_ms=60.0,
+        cache_state="clean_start",
+        seed=77,
+    )
+    preloaded = _make_run(
+        pass_canonical_gates,
+        cold_ttft_ms=280.0,
+        warm_ttft_ms=75.0,
+        cache_state="preloaded",
+        seed=77,
+    )
+    res = compare_clean_start_vs_preloaded(clean, preloaded)
+    assert res.compatible is True
+    assert res.warm_ttft.delta_p50_pct == pytest.approx(25.0)
+    assert res.cold_ttft.delta_p50_pct is not None and res.cold_ttft.delta_p50_pct < 0.0
+
+
+# =============================================================================
+# 4. Real HTTP Server + Prometheus Scraper + CLI + Evolith Receipt Validation
+# =============================================================================
+
+
+def test_cli_endurance_http_end_to_end_and_evolith_receipt(tmp_path: Path):
+    """Run HTTP SSE + Prometheus /metrics server; verify CLI, receipts, privacy & exit codes."""
+    stub = EnduranceFixtureClient(cold_ttft_ms=150.0, warm_ttft_ms=20.0, tpot_ms=6.0)
+    metrics_state = {"evictions": 100, "reclaims": 50}
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format_str, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/health":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+                return
+            if self.path == "/metrics":
+                with lock:
+                    metrics_state["evictions"] += 7
+                    metrics_state["reclaims"] += 3
+                    ev = metrics_state["evictions"]
+                    rec = metrics_state["reclaims"]
+                body = (
+                    "# TYPE zstep:prefix_cache_evictions_total counter\n"
+                    f"zstep:prefix_cache_evictions_total {ev}\n"
+                    "# TYPE zstep:apc_recurrent_internal_reclaims_total counter\n"
+                    f"zstep:apc_recurrent_internal_reclaims_total {rec}\n"
+                    "# TYPE zstep:apc_recurrent_checkpoints_used gauge\n"
+                    "zstep:apc_recurrent_checkpoints_used 240\n"
+                    "# TYPE zstep:apc_recurrent_checkpoints_capacity gauge\n"
+                    "zstep:apc_recurrent_checkpoints_capacity 255\n"
+                    "# TYPE zstep:kv_cache_usage_perc gauge\n"
+                    "zstep:kv_cache_usage_perc 0.89\n"
+                    "# TYPE DCGM_FI_DEV_FB_USED gauge\n"
+                    'DCGM_FI_DEV_FB_USED{gpu="0"} 12000\n'
+                    'DCGM_FI_DEV_FB_USED{gpu="1"} 12500\n'
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            messages = req["messages"]
+            if not req.get("stream"):
+                prompt = messages[0]["content"]
+                if req.get("max_tokens") == 1:
+                    usage = {
+                        "prompt_tokens": 260,
+                        "completion_tokens": 1,
+                        "prompt_tokens_details": {"cached_tokens": 0},
+                    }
+                    text = "ok"
+                else:
+                    code = next((c for c in ("739184", "842917", "519283") if c in prompt), None)
+                    text = code or ("Paris" if "France" in prompt else "1591")
+                    usage = {
+                        "prompt_tokens": 33000,
+                        "completion_tokens": 8,
+                        "prompt_tokens_details": {"cached_tokens": 20000},
+                    }
+                payload = json.dumps(
+                    {"choices": [{"message": {"content": text}}], "usage": usage}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            headers = {
+                "x-evalith-phase": self.headers.get("x-evalith-phase", ""),
+                "x-agent-branch-id": self.headers.get("x-agent-branch-id", ""),
+            }
+            with lock:
+                res = stub.chat_completion_messages(
+                    messages,
+                    max_tokens=req["max_tokens"],
+                    tools=req.get("tools"),
+                    extra_headers=headers,
+                )
+            frames = [
+                {
+                    "choices": [
+                        {
+                            "delta": {"content": res.content, "tool_calls": res.tool_calls},
+                            "finish_reason": res.finish_reason,
+                        }
+                    ]
+                },
+                {
+                    "usage": {
+                        "prompt_tokens": res.prompt_tokens,
+                        "completion_tokens": res.completion_tokens,
+                        "prompt_tokens_details": {"cached_tokens": res.cached_tokens},
+                    }
+                },
+            ]
+            sse = "".join(f"data: {json.dumps(f)}\n\n" for f in frames) + "data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(sse.encode("utf-8"))
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        out_path = tmp_path / "endurance_smoke.json"
+        receipt_path = tmp_path / "evolith_receipt.json"
+        ledger_path = tmp_path / "ledger.jsonl"
+        runner = CliRunner()
+        res = runner.invoke(
+            app,
+            [
+                "endurance",
+                "--endpoint",
+                f"http://127.0.0.1:{port}",
+                "--model",
+                "fixture-model",
+                "--profile",
+                "smoke",
+                "--concurrency",
+                "1",
+                "--target-context-tokens",
+                "1024",
+                "--metrics-url",
+                f"http://127.0.0.1:{port}/metrics",
+                "--engine",
+                "zstep",
+                "--version",
+                "wave35-test",
+                "--hardware",
+                "sm120-8x5090",
+                "--tp-size",
+                "8",
+                "--api-key",
+                "super-secret-token",
+                "--output",
+                str(out_path),
+                "--save-receipt",
+                str(receipt_path),
+                "--ledger",
+                str(ledger_path),
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        assert out_path.is_file() and receipt_path.is_file() and ledger_path.is_file()
+
+        # Append-only guard refuses overwriting existing --output path
+        res_overwrite = runner.invoke(
+            app,
+            [
+                "endurance",
+                "--endpoint",
+                f"http://127.0.0.1:{port}",
+                "--model",
+                "fixture-model",
+                "--profile",
+                "smoke",
+                "--output",
+                str(out_path),
+            ],
+        )
+        assert res_overwrite.exit_code != 0
+
+        # Validate privacy on both artifacts
+        out_text = out_path.read_text(encoding="utf-8")
+        rec_text = receipt_path.read_text(encoding="utf-8")
+        assert find_privacy_violations(out_text) == []
+        assert find_privacy_violations(rec_text) == []
+        assert "super-secret-token" not in out_text
+        assert "PRIVATE_FACT" not in out_text
+
+        # Validate endurance report telemetry from live Prometheus scrape
+        report = EnduranceReportV1.model_validate_json(out_text)
+        assert report.passed
+        ser = report.series["tool_use"]
+        assert ser.pressure_evidence.pressure_observed is True
+        assert ser.pressure_evidence.post_reclaim_continuation_observed is True
+        p2_tel = ser.phases["phase2_interleaved_long"].telemetry
+        assert p2_tel is not None
+        assert p2_tel.kv_evictions.status == "available"
+        assert (p2_tel.kv_evictions.delta or 0) > 0
+        assert p2_tel.peak_gpu_memory_used_mb == 24500.0
+
+        # Validate Evolith ReceiptV1 wire compatibility
+        receipt = load_receipt(receipt_path)
+        assert receipt.schema_version == "evalith.receipt.v1"
+        assert receipt.gates.passed is True
+        assert len(receipt.scenarios) == 6
+        assert receipt.agent_trace is not None
+        assert receipt.fingerprint.extra_flags["endurance_profile"] == "smoke"
+        assert receipt.fingerprint.extra_flags["never_reset_service"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_cli_endurance_fails_nonzero_on_gate_failure_and_compare_cli_exit_codes(
+    pass_canonical_gates,
+    tmp_path: Path,
+    monkeypatch,
+):
+    # CLI endurance exits 1 on required gate failure and still preserves diagnostics!
+    monkeypatch.setattr(
+        "evalith.cli.OpenAIEndpointClient",
+        lambda *a, **kw: EnduranceFixtureClient(fault="malformed_tool_json"),
+    )
+    bad_out = tmp_path / "failed_endurance.json"
+    bad_rec = tmp_path / "failed_receipt.json"
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "endurance",
+            "--endpoint",
+            "http://fixture.invalid",
+            "--model",
+            "fixture-model",
+            "--profile",
+            "smoke",
+            "--concurrency",
+            "1",
+            "--output",
+            str(bad_out),
+            "--save-receipt",
+            str(bad_rec),
+        ],
+    )
+    assert res.exit_code == 1
+    assert bad_out.is_file() and bad_rec.is_file()
+    failed_report = EnduranceReportV1.model_validate_json(bad_out.read_text(encoding="utf-8"))
+    assert not failed_report.passed
+    assert "tool_call_validity" in failed_report.endurance_gates.failed_case_ids
+
+    # CLI endurance-compare exit codes: 1=REJECTED, 2=INCONCLUSIVE, 0=ACCEPTED
+    inc1 = tmp_path / "inc1.json"
+    inc2 = tmp_path / "inc2.json"
+    cand_win1 = tmp_path / "cand_win1.json"
+    cand_win2 = tmp_path / "cand_win2.json"
+    cand_reg1 = tmp_path / "cand_reg1.json"
+    cand_reg2 = tmp_path / "cand_reg2.json"
+
+    save_endurance_report(
+        _make_run(pass_canonical_gates, cold_ttft_ms=400.0, warm_ttft_ms=60.0), inc1
+    )
+    save_endurance_report(
+        _make_run(pass_canonical_gates, cold_ttft_ms=400.0, warm_ttft_ms=60.0), inc2
+    )
+    save_endurance_report(
+        _make_run(pass_canonical_gates, cold_ttft_ms=390.0, warm_ttft_ms=45.0), cand_win1
+    )
+    save_endurance_report(
+        _make_run(pass_canonical_gates, cold_ttft_ms=390.0, warm_ttft_ms=45.0), cand_win2
+    )
+    save_endurance_report(
+        _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=90.0), cand_reg1
+    )
+    save_endurance_report(
+        _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=90.0), cand_reg2
+    )
+
+    md_out = tmp_path / "compare.md"
+    json_out = tmp_path / "compare.json"
+    res_acc = runner.invoke(
+        app,
+        [
+            "endurance-compare",
+            "--candidate", str(cand_win1),
+            "--candidate", str(cand_win2),
+            "--incumbent", str(inc1),
+            "--incumbent", str(inc2),
+            "--orders", "AB,BA",
+            "--min-warm-samples", "5",
+            "--json-out", str(json_out),
+            "--markdown-out", str(md_out),
+        ],
+    )
+    assert res_acc.exit_code == 0, res_acc.output
+    assert json_out.is_file() and md_out.is_file()
+
+    res_rej = runner.invoke(
+        app,
+        [
+            "endurance-compare",
+            "--candidate", str(cand_reg1),
+            "--candidate", str(cand_reg2),
+            "--incumbent", str(inc1),
+            "--incumbent", str(inc2),
+            "--orders", "AB,BA",
+            "--min-warm-samples", "5",
+        ],
+    )
+    assert res_rej.exit_code == 1
+
+    res_inc = runner.invoke(
+        app,
+        [
+            "endurance-compare",
+            "--candidate", str(cand_win1),
+            "--incumbent", str(inc1),
+            "--orders", "AB",
+            "--min-pairs", "2",
+            "--min-warm-samples", "5",
+        ],
+    )
+    assert res_inc.exit_code == 2
+
+
+def test_telemetry_unit_adapters_and_composite_delta():
+    # Direct unit test on counter delta reset + composite adapter fallback
+    snaps = [
+        TelemetrySnapshot(phase="p2", available=True, kv_evictions_total=50),
+        TelemetrySnapshot(phase="p2", available=True, kv_evictions_total=80),
+        TelemetrySnapshot(phase="p2", available=True, kv_evictions_total=12),
+    ]
+    delta = compute_counter_delta(snaps, "kv_evictions_total")
+    assert delta.status == "counter_reset"
+    assert delta.reset_detected is True
+    assert delta.delta is None
+
+    phase_delta = compute_phase_telemetry_delta("p2", snaps)
+    assert phase_delta.eviction_attribution.status == "counter_reset"
+    assert "kv_evictions_total" in phase_delta.counter_resets
+
+    # Null + unreachable HTTP adapters stay cleanly unavailable without throwing
+    comp = CompositeTelemetryAdapter(
+        [
+            NullTelemetryAdapter(),
+            PrometheusMetricsAdapter("http://127.0.0.1:1/metrics", timeout_s=0.1),
+            JsonTelemetryAdapter("http://127.0.0.1:1/gpu", timeout_s=0.1),
+        ]
+    )
+    snap = comp.collect(phase="p1", elapsed_s=0.5)
+    assert snap.available is False
+    assert snap.kv_evictions_total is None
+    assert snap.gpu_memory_used_mb is None
+
+
+def test_core_modules_free_of_torch_cuda_and_z3():
+    """Verify endurance and telemetry core modules stay pure stdlib HTTP with zero Torch/CUDA/Z3."""
+    root = Path(__file__).resolve().parents[1] / "src" / "evalith"
+    for mod_name in ("telemetry.py", "endurance.py", "endurance_compare.py"):
+        src = (root / mod_name).read_text(encoding="utf-8")
+        assert "import torch" not in src
+        assert "from torch" not in src
+        assert "import z3" not in src
+        assert "from z3" not in src
+        assert "pynvml" not in src
+
+
+def test_window_drift_regression_is_rejected(pass_canonical_gates):
+    inc1 = _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=50.0)
+    inc2 = _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=50.0)
+    cand1 = _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=50.0)
+    cand2 = _make_run(pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=50.0)
+
+    for rep in (inc1, inc2):
+        rep.series["tool_use"].window_drift.window_count = 3
+        rep.series["tool_use"].window_drift.warm_ttft_p95_drift_pct = 2.0
+    for rep in (cand1, cand2):
+        rep.series["tool_use"].window_drift.window_count = 3
+        rep.series["tool_use"].window_drift.warm_ttft_p95_drift_pct = 22.0
+
+    verdict = compare_endurance_runs(
+        [
+            PairedEnduranceRun(order="AB", candidate=cand1, incumbent=inc1),
+            PairedEnduranceRun(order="BA", candidate=cand2, incumbent=inc2),
+        ],
+        policy=EnduranceComparisonPolicy(
+            min_warm_samples_per_run=5, max_window_drift_regression_pp=5.0
+        ),
+    )
+    assert verdict.status == VerdictStatus.REJECTED
+    assert any("drift" in r for r in verdict.series_verdicts["tool_use"].regression_reasons)
+
+
+def test_clean_start_vs_preloaded_rejects_mismatched_seed(pass_canonical_gates):
+    clean = _make_run(
+        pass_canonical_gates,
+        cold_ttft_ms=300.0,
+        warm_ttft_ms=60.0,
+        cache_state="clean_start",
+        seed=1,
+    )
+    preloaded = _make_run(
+        pass_canonical_gates, cold_ttft_ms=280.0, warm_ttft_ms=65.0, cache_state="preloaded", seed=2
+    )
+    res = compare_clean_start_vs_preloaded(clean, preloaded)
+    assert res.compatible is False
+    assert any("seed mismatch" in i for i in res.compatibility_issues)
+
