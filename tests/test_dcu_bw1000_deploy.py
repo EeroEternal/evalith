@@ -69,3 +69,18 @@ def test_dcu_bw1000_templates_validate() -> None:
         assert spec.env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:False"
         assert "--no-enable-prefix-caching" in spec.serve_args
         assert "--enable-prefix-caching" not in spec.serve_args
+        # Dockerfile.dcu uses `ENTRYPOINT ["zs-server"]`, so serve_args must start
+        # directly with the `serve` subcommand (never a redundant `zstep` prefix).
+        assert spec.serve_args[0] == "serve"
+        cmd = build_docker_run_cmd(
+            spec,
+            container_name=f"evalith-dcu-tp{expected_tp}",
+            gpu_ids=list(range(expected_tp)),
+            remote_overlay_dir="/tmp/ov",
+            remote_cache_dir="/tmp/cache",
+            overlay_rel_paths=[],
+        )
+        img_idx = cmd.index(spec.docker_image)
+        effective_container_argv = ["zs-server", *cmd[img_idx + 1 :]]
+        assert effective_container_argv[:2] == ["zs-server", "serve"]
+        assert "zstep" not in effective_container_argv[:3]

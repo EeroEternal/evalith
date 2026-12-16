@@ -24,7 +24,6 @@ env:
   PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
   HSA_ENABLE_SDMA: "0"
 serve_args:
-  - zstep
   - serve
   - --host
   - 0.0.0.0
