@@ -33,6 +33,7 @@ def command(args):
         "--series-mode",
         "tool_use",
         "--diagnostic",
+        "--no-enable-thinking",
         "--cache-state",
         "clean_start",
         "--apc-mode",
@@ -103,6 +104,10 @@ def summarize(directory):
         rows[cell] = {
             "fingerprint": fp.model_dump(),
             "cycles": series.cycles_completed,
+            "output_tps": (
+                series.tokens.generated_tokens / series.measured_wall_s
+                if series.measured_wall_s > 0 else None
+            ),
             "warm_ttft_ms": series.overall_warm_ttft_ms.model_dump(),
             "cold_ttft_ms": series.overall_cold_ttft_ms.model_dump(),
             "tpot_ms": series.overall_tpot_ms.model_dump(),
