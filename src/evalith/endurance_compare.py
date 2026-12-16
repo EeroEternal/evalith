@@ -12,7 +12,10 @@ Core rules:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import statistics
+from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -24,7 +27,7 @@ from evalith.endurance import (
     compute_report_content_sha256,
 )
 from evalith.privacy import sanitize_text
-from evalith.schema import VerdictStatus
+from evalith.schema import EVALITH_VERSION, EngineFingerprint, VerdictStatus
 
 
 class EnduranceComparisonPolicy(BaseModel):
@@ -126,6 +129,72 @@ class EnduranceComparisonVerdictV1(BaseModel):
     reasons: list[str] = Field(default_factory=list)
 
 
+class PairedEvidenceSummary(BaseModel):
+    """Immutable provenance link for one paired AB/BA comparison run."""
+
+    order: Literal["AB", "BA"]
+    candidate_run_id: str
+    candidate_content_sha256: str
+    incumbent_run_id: str
+    incumbent_content_sha256: str
+    workload_id: str
+    schedule_sha256: str
+
+
+class EnduranceCertificationReceiptV1(BaseModel):
+    """Auditable comparative certification receipt required for formal promotion."""
+
+    schema_version: Literal["evalith.endurance_certification.v1"] = (
+        "evalith.endurance_certification.v1"
+    )
+    evalith_version: str = EVALITH_VERSION
+    created_at_utc: str = Field(
+        default_factory=lambda: datetime.now(UTC).isoformat(timespec="seconds")
+    )
+    receipt_kind: Literal["certification"] = "certification"
+    status: VerdictStatus
+    certification_eligible: bool
+    policy_sha256: str
+    candidate_fingerprint: EngineFingerprint | None = None
+    incumbent_fingerprint: EngineFingerprint | None = None
+    ab_ba_evidence: list[PairedEvidenceSummary] = Field(default_factory=list)
+    verdict: EnduranceComparisonVerdictV1
+
+
+def build_endurance_certification_receipt(
+    pairs: list[PairedEnduranceRun],
+    verdict: EnduranceComparisonVerdictV1,
+) -> EnduranceCertificationReceiptV1:
+    """Build a sanitized, auditable comparative certification receipt from AB/BA pairs."""
+    policy_raw = json.dumps(
+        verdict.policy.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
+    ).encode()
+    policy_sha = hashlib.sha256(policy_raw).hexdigest()
+    evidence = [
+        PairedEvidenceSummary(
+            order=p.order,
+            candidate_run_id=p.candidate.manifest.run_id,
+            candidate_content_sha256=compute_report_content_sha256(p.candidate),
+            incumbent_run_id=p.incumbent.manifest.run_id,
+            incumbent_content_sha256=compute_report_content_sha256(p.incumbent),
+            workload_id=p.candidate.manifest.workload_id,
+            schedule_sha256=p.candidate.manifest.schedule_sha256,
+        )
+        for p in pairs
+    ]
+    cert = EnduranceCertificationReceiptV1(
+        status=verdict.status,
+        certification_eligible=(verdict.status == VerdictStatus.ACCEPTED),
+        policy_sha256=policy_sha,
+        candidate_fingerprint=pairs[0].candidate.manifest.fingerprint if pairs else None,
+        incumbent_fingerprint=pairs[0].incumbent.manifest.fingerprint if pairs else None,
+        ab_ba_evidence=evidence,
+        verdict=verdict,
+    )
+    cleaned = sanitize_text(cert.model_dump_json())
+    return EnduranceCertificationReceiptV1.model_validate_json(cleaned)
+
+
 class CacheStateComparisonResult(BaseModel):
     """Comparison between a clean-start run and a preloaded run with matched schedule & seed."""
 
@@ -210,27 +279,35 @@ def _check_pair_compatibility(
     if policy.verify_execution_order:
         c_start, c_end = cm.started_epoch_s, cm.finished_epoch_s
         i_start, i_end = im.started_epoch_s, im.finished_epoch_s
-        if c_start > 0.0 and c_end > 0.0 and i_start > 0.0 and i_end > 0.0:
-            if pair.order == "AB" and c_end < i_start:
-                issues.append(
-                    "execution_order_mismatch: pair labeled AB (incumbent before candidate) "
-                    "but candidate finished strictly before incumbent started"
-                )
-            elif pair.order == "BA" and i_end < c_start:
-                issues.append(
-                    "execution_order_mismatch: pair labeled BA (candidate before incumbent) "
-                    "but incumbent finished strictly before candidate started"
-                )
+        c_valid = 0.0 < c_start < c_end
+        i_valid = 0.0 < i_start < i_end
+        if not (c_valid and i_valid):
+            issues.append(
+                "invalid_or_missing_execution_timestamps: require 0 < started_epoch_s < "
+                "finished_epoch_s on both candidate and incumbent reports"
+            )
+        elif pair.order == "AB" and i_end > c_start:
+            issues.append(
+                "ab_temporal_order_or_overlap_violation: pair labeled AB requires "
+                f"incumbent.finished_epoch_s ({i_end}) <= candidate.started_epoch_s ({c_start})"
+            )
+        elif pair.order == "BA" and c_end > i_start:
+            issues.append(
+                "ba_temporal_order_or_overlap_violation: pair labeled BA requires "
+                f"candidate.finished_epoch_s ({c_end}) <= incumbent.started_epoch_s ({i_start})"
+            )
     return issues
 
 
-def _peak_gpu_memory_mb(series: SeriesEnduranceResult) -> float | None:
+def _gpu_memory_coverage(series: SeriesEnduranceResult) -> tuple[float | None, int, int]:
+    """Return (peak_mb_or_none, phases_with_gpu_mem, total_phases)."""
+    total = len(series.phases)
     vals = [
         p.telemetry.peak_gpu_memory_used_mb
         for p in series.phases.values()
         if p.telemetry is not None and p.telemetry.peak_gpu_memory_used_mb is not None
     ]
-    return max(vals) if vals else None
+    return (max(vals) if vals else None, len(vals), total)
 
 
 def _compare_single_series(
@@ -337,13 +414,13 @@ def _compare_single_series(
 
         if (
             policy.require_matched_budgets
-            and c_ser.workload_prompts_sha256
-            and i_ser.workload_prompts_sha256
-            and c_ser.workload_prompts_sha256 != i_ser.workload_prompts_sha256
+            and c_ser.canonical_trace_sha256
+            and i_ser.canonical_trace_sha256
+            and c_ser.canonical_trace_sha256 != i_ser.canonical_trace_sha256
         ):
             compat_issues.append(
-                f"pair[{idx}]: prompt content digest mismatch "
-                f"({c_ser.workload_prompts_sha256} vs {i_ser.workload_prompts_sha256})"
+                f"pair[{idx}]: canonical logical trace digest mismatch "
+                f"({c_ser.canonical_trace_sha256} vs {i_ser.canonical_trace_sha256})"
             )
 
         only_missing_apc_telem = (
@@ -376,20 +453,26 @@ def _compare_single_series(
             )
 
         # P1-1: GPU memory resource budget check.
-        # Configured + missing telemetry -> INCONCLUSIVE (never silently skipped!).
         # Configured + exceeded -> REJECTED.
+        # Configured + missing OR partial telemetry across phases -> INCONCLUSIVE!
         mem_cap = policy.max_gpu_memory_mb or pair.candidate.plan.budgets.max_gpu_memory_mb
         if mem_cap is not None:
-            peak_mem = _peak_gpu_memory_mb(c_ser)
-            if peak_mem is None or pair.candidate.resource_budget_status == "telemetry_unavailable":
-                insuff_issues.append(
-                    f"pair[{idx}]: GPU memory budget {mem_cap:.1f} MiB configured "
-                    "but GPU memory telemetry is unavailable"
-                )
-            elif peak_mem > mem_cap:
+            peak_mem, cov_phases, tot_phases = _gpu_memory_coverage(c_ser)
+            if peak_mem is not None and peak_mem > mem_cap:
                 gate_failures.append(
                     f"pair[{idx}]: peak GPU memory {peak_mem:.1f} MiB "
                     f"exceeds budget {mem_cap:.1f} MiB"
+                )
+            elif (
+                peak_mem is None
+                or tot_phases == 0
+                or cov_phases < tot_phases
+                or pair.candidate.resource_budget_status == "telemetry_unavailable"
+            ):
+                insuff_issues.append(
+                    f"pair[{idx}]: GPU memory budget {mem_cap:.1f} MiB configured "
+                    f"but GPU memory telemetry coverage is incomplete "
+                    f"({cov_phases}/{tot_phases} phases)"
                 )
 
         # Sample sufficiency checks

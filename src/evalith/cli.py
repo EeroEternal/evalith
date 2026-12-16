@@ -36,6 +36,7 @@ from evalith.endurance import (
 from evalith.endurance_compare import (
     EnduranceComparisonPolicy,
     PairedEnduranceRun,
+    build_endurance_certification_receipt,
     compare_endurance_runs,
     render_endurance_comparison_markdown,
 )
@@ -600,6 +601,13 @@ def endurance_compare_cmd(
         bool, typer.Option("--require-exercised-pressure")
     ] = False,
     json_out: Annotated[Path | None, typer.Option("--json-out")] = None,
+    cert_out: Annotated[
+        Path | None,
+        typer.Option(
+            "--cert-out",
+            help="Optional output path for evalith.endurance_certification.v1 JSON receipt.",
+        ),
+    ] = None,
     markdown_out: Annotated[Path | None, typer.Option("--markdown-out")] = None,
 ) -> None:
     """Compare candidate vs incumbent endurance reports across repeated AB/BA pairs."""
@@ -641,6 +649,10 @@ def endurance_compare_cmd(
     if json_out is not None:
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(verdict.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    if cert_out is not None:
+        cert = build_endurance_certification_receipt(pairs, verdict)
+        cert_out.parent.mkdir(parents=True, exist_ok=True)
+        cert_out.write_text(cert.model_dump_json(indent=2) + "\n", encoding="utf-8")
     if markdown_out is not None:
         markdown_out.parent.mkdir(parents=True, exist_ok=True)
         markdown_out.write_text(md, encoding="utf-8")

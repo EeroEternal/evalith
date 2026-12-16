@@ -478,6 +478,7 @@ class RequestTraceRecord(BaseModel):
     is_resume: bool = False
     is_cold_control: bool = False
     prompt_sha256: str = ""
+    canonical_prompt_sha256: str = ""
     token_ids_sha256: str | None = None
     prompt_tokens: int = 0
     cached_tokens: int | None = None
@@ -594,6 +595,7 @@ class ForkParityRecord(BaseModel):
     warm_fork_oracle_passed: bool = False
     cold_ref_oracle_passed: bool = False
     cold_ref_cached_tokens: int | None = None
+    cold_ref_cache_unreported: bool = False
     cold_ref_cache_contaminated: bool = False
     parity_matched: bool = False
     original_tail_recovered: bool = False
@@ -606,12 +608,15 @@ class ForkParityRecord(BaseModel):
 
 
 class EndurancePressureEvidence(BaseModel):
-    """Explicit separation of semantic, APC cache, post-reclaim, and original-tail evidence."""
+    """Explicit separation of semantic, APC cache, KV/checkpoint recovery, and tail evidence."""
 
     semantic_recovery_verified: bool = False
     apc_cache_reuse_verified: bool = False
     cache_telemetry_present: bool = False
+    cold_control_cache_telemetry_present: bool = False
     pressure_observed: bool = False
+    kv_eviction_recovery_verified: bool = False
+    checkpoint_reclaim_recovery_verified: bool = False
     post_reclaim_recovery_verified: bool = False
     post_reclaim_continuation_observed: bool = False
     fork_vs_cold_parity_verified: bool = False
@@ -626,11 +631,15 @@ class SeriesEnduranceResult(BaseModel):
     series: Literal["tool_use", "synthetic_replay"]
     passed: bool
     partial_run: bool = False
+    duration_satisfied: bool = True
     wall_s: float = 0.0
     measured_wall_s: float = 0.0
     cold_control_wall_s: float = 0.0
     total_execution_wall_s: float = 0.0
     cycles_completed: int = 0
+    workload_spec_sha256: str = ""
+    canonical_trace_sha256: str = ""
+    raw_trace_sha256: str = ""
     workload_prompts_sha256: str = ""
     cold_control_input_mode: Literal[
         "isolated_endpoint_exact_input", "single_endpoint_deterministic_nonce"
@@ -713,31 +722,56 @@ class EnduranceReportV1(BaseModel):
 
 
 def compute_report_content_sha256(report: EnduranceReportV1) -> str:
-    """Compute a deterministic digest of measured traces & metrics independent of run_id/timestamps.
+    """Compute a complete digest of verdict-relevant report data independent of run_id/timestamps.
 
-    Prevents cloned or run_id-renamed reports from masquerading as independent AB/BA replicates.
+    Covers budgets, gates, certification status, per-phase summaries, goodput, drift, pressure
+    evidence, telemetry, and traces so cloned or tampered reports are always detected.
     """
     payload: dict[str, Any] = {
         "workload_id": report.manifest.workload_id,
         "schedule_sha256": report.manifest.schedule_sha256,
         "fingerprint": report.manifest.fingerprint.model_dump(mode="json"),
+        "budgets": report.plan.budgets.model_dump(mode="json"),
+        "canonical_gates": report.canonical_gates.model_dump(mode="json"),
+        "endurance_gates": report.endurance_gates.model_dump(mode="json"),
+        "passed": report.passed,
+        "receipt_kind": report.receipt_kind,
+        "certification_eligible": report.certification_eligible,
+        "certification_block_reasons": report.certification_block_reasons,
+        "resource_budget_status": report.resource_budget_status,
         "series": {},
     }
     for sname in sorted(report.series):
         s = report.series[sname]
         payload["series"][sname] = {
+            "passed": s.passed,
+            "partial_run": s.partial_run,
+            "duration_satisfied": s.duration_satisfied,
             "measured_wall_s": s.measured_wall_s,
             "cold_control_wall_s": s.cold_control_wall_s,
+            "cycles_completed": s.cycles_completed,
+            "workload_spec_sha256": s.workload_spec_sha256,
+            "canonical_trace_sha256": s.canonical_trace_sha256,
             "overall_cold_ttft_ms": s.overall_cold_ttft_ms.model_dump(mode="json"),
             "overall_warm_ttft_ms": s.overall_warm_ttft_ms.model_dump(mode="json"),
             "overall_tpot_ms": s.overall_tpot_ms.model_dump(mode="json"),
+            "overall_task_completion_s": s.overall_task_completion_s.model_dump(mode="json"),
+            "successful_tasks_per_hour": s.successful_tasks_per_hour,
+            "slo_goodput_ratio": s.slo_goodput_ratio,
+            "slo_goodput_tasks_per_hour": s.slo_goodput_tasks_per_hour,
+            "window_drift": s.window_drift.model_dump(mode="json"),
+            "pressure_evidence": s.pressure_evidence.model_dump(mode="json"),
             "tokens": s.tokens.model_dump(mode="json"),
+            "phases": {
+                pname: pm.model_dump(mode="json") for pname, pm in sorted(s.phases.items())
+            },
             "traces": [
                 (
                     t.phase,
                     t.session_id,
                     t.turn_index,
                     t.prompt_sha256,
+                    t.canonical_prompt_sha256,
                     t.prompt_tokens,
                     t.cached_tokens,
                     t.completion_tokens,
@@ -1251,6 +1285,38 @@ def _messages_sha256(messages: list[dict[str, Any]]) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+def _canonical_messages_sha256(messages: list[dict[str, Any]]) -> str:
+    """Hash logical conversation trajectory with random model-generated tool_call_ids normalized."""
+    id_map: dict[str, str] = {}
+
+    def _norm_id(raw_id: Any) -> Any:
+        if not isinstance(raw_id, str) or not raw_id:
+            return raw_id
+        if raw_id not in id_map:
+            id_map[raw_id] = f"__call_{len(id_map)}__"
+        return id_map[raw_id]
+
+    normalized: list[dict[str, Any]] = []
+    for msg in messages:
+        copy_m: dict[str, Any] = dict(msg)
+        if "tool_call_id" in copy_m:
+            copy_m["tool_call_id"] = _norm_id(copy_m["tool_call_id"])
+        if isinstance(copy_m.get("tool_calls"), list):
+            norm_calls: list[dict[str, Any]] = []
+            for tc in copy_m["tool_calls"]:
+                if isinstance(tc, dict):
+                    tc_copy = dict(tc)
+                    if "id" in tc_copy:
+                        tc_copy["id"] = _norm_id(tc_copy["id"])
+                    norm_calls.append(tc_copy)
+                else:
+                    norm_calls.append(tc)
+            copy_m["tool_calls"] = norm_calls
+        normalized.append(copy_m)
+    raw = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
 def _run_series(
     client: OpenAIEndpointClient,
     plan: EndurancePlan,
@@ -1321,6 +1387,7 @@ def _run_series(
         req_counter += 1
         req_id = f"{run_id}-{series[:4]}-{req_counter:05d}"
         prompt_hash = _messages_sha256(messages)
+        canonical_hash = _canonical_messages_sha256(messages)
         headers = {
             "x-agent-session-id": session_id,
             "x-agent-branch-id": branch_id,
@@ -1376,6 +1443,7 @@ def _run_series(
             is_resume=is_resume,
             is_cold_control=is_cold_control,
             prompt_sha256=prompt_hash,
+            canonical_prompt_sha256=canonical_hash,
             prompt_tokens=out.prompt_tokens,
             cached_tokens=cached_val,
             completion_tokens=out.completion_tokens,
@@ -2135,6 +2203,15 @@ def _run_series(
             partial_run = True
         cycles_completed += 1
 
+    p6_elapsed_s = time.perf_counter() - p6_t0
+    duration_satisfied = p6_elapsed_s >= plan.endurance_duration_s
+    if not duration_satisfied:
+        partial_run = True
+        failure_reasons.append(
+            f"{p6_name}: stopped early after {p6_elapsed_s:.3f}s < "
+            f"required endurance_duration_s={plan.endurance_duration_s:.1f}s "
+            f"(cycles={cycles_completed})"
+        )
     p6_snaps.append(_snap(p6_name))
     all_traces.extend(p6_traces)
     phase_metrics[p6_name] = _aggregate_phase_metrics(
@@ -2143,9 +2220,13 @@ def _run_series(
         p6_durs,
         p6_ok,
         p6_fail,
-        time.perf_counter() - p6_t0,
+        p6_elapsed_s,
         compute_phase_telemetry_delta(p6_name, p6_snaps),
-        completed=(cycles_completed >= plan.endurance_min_cycles and p6_fail == 0),
+        completed=(
+            cycles_completed >= plan.endurance_min_cycles
+            and duration_satisfied
+            and p6_fail == 0
+        ),
     )
 
     # Capture measured_wall_s strictly BEFORE cold controls so cold control duration
@@ -2214,11 +2295,11 @@ def _run_series(
             if hop == 1:
                 rec_obj.cold_ref_ttft_ms = trec.ttft_ms
                 rec_obj.cold_ref_cached_tokens = trec.cached_tokens
+                # APC-01 for cold control: missing cached_tokens invalidates cold-control certainty.
+                if trec.cached_tokens is None:
+                    rec_obj.cold_ref_cache_unreported = True
                 # APC-04: if cold control itself hits warm cache, the cold reference is invalid.
-                if (
-                    trec.cached_tokens is not None
-                    and trec.cached_tokens > plan.cold_cache_max_tokens
-                ):
+                elif trec.cached_tokens > plan.cold_cache_max_tokens:
                     rec_obj.cold_ref_cache_contaminated = True
                     trec.status = "error"
                     trec.error_code = "cold_control_cache_contaminated"
@@ -2485,46 +2566,59 @@ def _run_series(
         kv_ev_observed or reclaim_observed or tail_ev_observed or high_cap_pressure
     )
 
-    # Find earliest timestamp where a monotonic reclaim/eviction increase actually occurred.
-    first_reclaim_elapsed_s: float | None = None
+    # Find earliest timestamp separately for KV evictions vs recurrent checkpoint reclaims.
+    first_kv_eviction_elapsed_s: float | None = None
+    first_cp_reclaim_elapsed_s: float | None = None
     prev_kv_ev: int | None = None
     prev_cp_rec: int | None = None
     for snap in all_telemetry:
         if snap.kv_evictions_total is not None:
             if prev_kv_ev is not None and snap.kv_evictions_total > prev_kv_ev:
-                first_reclaim_elapsed_s = (
+                first_kv_eviction_elapsed_s = (
                     snap.elapsed_s
-                    if first_reclaim_elapsed_s is None
-                    else min(first_reclaim_elapsed_s, snap.elapsed_s)
+                    if first_kv_eviction_elapsed_s is None
+                    else min(first_kv_eviction_elapsed_s, snap.elapsed_s)
                 )
             prev_kv_ev = snap.kv_evictions_total
         if snap.checkpoint_reclaims_total is not None:
             if prev_cp_rec is not None and snap.checkpoint_reclaims_total > prev_cp_rec:
-                first_reclaim_elapsed_s = (
+                first_cp_reclaim_elapsed_s = (
                     snap.elapsed_s
-                    if first_reclaim_elapsed_s is None
-                    else min(first_reclaim_elapsed_s, snap.elapsed_s)
+                    if first_cp_reclaim_elapsed_s is None
+                    else min(first_cp_reclaim_elapsed_s, snap.elapsed_s)
                 )
             prev_cp_rec = snap.checkpoint_reclaims_total
 
-    # 3) Post-reclaim recovery: requires direct reclaim/eviction BEFORE a subsequent warm
-    # resume turn that BOTH passed oracle AND achieved actual APC cache reuse (cached_tokens > 0).
-    post_reclaim_recovery_ok = (
-        (reclaim_observed or kv_ev_observed)
-        and first_reclaim_elapsed_s is not None
-        and any(
+    def _has_cache_reusing_resume_after(threshold_s: float | None) -> bool:
+        if threshold_s is None:
+            return False
+        return any(
             t.is_resume
             and t.status == "ok"
             and t.oracle_passed
             and (t.cached_tokens is not None and t.cached_tokens > 0)
-            and t.elapsed_s >= first_reclaim_elapsed_s
+            and t.elapsed_s >= threshold_s
             for t in measured_traces
         )
-    )
 
-    # 4) Fork parity (including APC-04 cold control non-contamination) & Original-tail recovery
+    # 3) Post-reclaim recovery: split ordinary KV eviction vs recurrent checkpoint reclaim!
+    kv_eviction_recovery_ok = kv_ev_observed and _has_cache_reusing_resume_after(
+        first_kv_eviction_elapsed_s
+    )
+    checkpoint_reclaim_recovery_ok = reclaim_observed and _has_cache_reusing_resume_after(
+        first_cp_reclaim_elapsed_s
+    )
+    post_reclaim_recovery_ok = kv_eviction_recovery_ok or checkpoint_reclaim_recovery_ok
+
+    # 4) Fork parity (including APC-01/APC-04 cold control evidence) & Original-tail recovery
+    cold_ctrl_cache_telem_ok = bool(fork_records) and all(
+        not f.cold_ref_cache_unreported for f in fork_records
+    )
     fork_parity_ok = bool(fork_records) and all(
-        f.parity_matched and not f.cold_ref_cache_contaminated for f in fork_records
+        f.parity_matched
+        and not f.cold_ref_cache_contaminated
+        and (plan.apc_mode != "required" or not f.cold_ref_cache_unreported)
+        for f in fork_records
     )
     orig_tail_ok = bool(fork_records) and all(
         f.original_tail_recovered
@@ -2540,6 +2634,8 @@ def _run_series(
         unexercised.append("counter_reset_invalidated_telemetry")
     if not cache_telemetry_present:
         unexercised.append("apc_cache_telemetry_unavailable")
+    if not cold_ctrl_cache_telem_ok:
+        unexercised.append("cold_control_cache_telemetry_unavailable")
     if not apc_cache_reuse_ok:
         unexercised.append("apc_cache_reuse_unverified")
     if not kv_ev_observed:
@@ -2548,6 +2644,10 @@ def _run_series(
         unexercised.append("checkpoint_reclaim_unexercised")
     if not tail_ev_observed:
         unexercised.append("active_tail_eviction_unexercised")
+    if not kv_eviction_recovery_ok:
+        unexercised.append("kv_eviction_recovery_unexercised")
+    if not checkpoint_reclaim_recovery_ok:
+        unexercised.append("checkpoint_reclaim_recovery_unexercised")
     if not post_reclaim_recovery_ok:
         unexercised.append("post_reclaim_continuation_unexercised")
     if not fork_parity_ok:
@@ -2559,7 +2659,10 @@ def _run_series(
         semantic_recovery_verified=semantic_recovery_ok,
         apc_cache_reuse_verified=apc_cache_reuse_ok,
         cache_telemetry_present=cache_telemetry_present,
+        cold_control_cache_telemetry_present=cold_ctrl_cache_telem_ok,
         pressure_observed=pressure_observed,
+        kv_eviction_recovery_verified=kv_eviction_recovery_ok,
+        checkpoint_reclaim_recovery_verified=checkpoint_reclaim_recovery_ok,
         post_reclaim_recovery_verified=post_reclaim_recovery_ok,
         post_reclaim_continuation_observed=post_reclaim_recovery_ok,
         fork_vs_cold_parity_verified=fork_parity_ok,
@@ -2569,10 +2672,11 @@ def _run_series(
     )
 
     apc_required_ok = plan.apc_mode != "required" or (
-        cache_telemetry_present and apc_cache_reuse_ok
+        cache_telemetry_present and cold_ctrl_cache_telem_ok and apc_cache_reuse_ok
     )
     series_passed = (
         not partial_run
+        and duration_satisfied
         and len(failure_reasons) == 0
         and total_failed_tasks == 0
         and total_timeouts == 0
@@ -2582,20 +2686,32 @@ def _run_series(
         and all(p.completed for p in phase_metrics.values())
     )
 
-    prompts_digest = hashlib.sha256(
+    # Three-tier workload digests (P1-3):
+    # - workload_spec_sha256: fixed task geometry, seed & rules (invariant across cycle count)
+    # - canonical_trace_sha256: Phases 1–5 logical trajectory with random tool_call_ids normalized
+    # - raw_trace_sha256: full raw prompt digest for exact audit traceability
+    raw_trace_digest = hashlib.sha256(
         "|".join(t.prompt_sha256 for t in measured_traces).encode()
+    ).hexdigest()[:16]
+    baseline_p15_traces = [t for t in measured_traces if t.phase != "phase6_endurance_loop"]
+    canonical_trace_digest = hashlib.sha256(
+        "|".join(t.canonical_prompt_sha256 for t in baseline_p15_traces).encode()
     ).hexdigest()[:16]
 
     return SeriesEnduranceResult(
         series=series,
         passed=series_passed,
         partial_run=partial_run,
+        duration_satisfied=duration_satisfied,
         wall_s=round(measured_wall_s, 3),
         measured_wall_s=round(measured_wall_s, 3),
         cold_control_wall_s=round(cold_control_wall_s, 3),
         total_execution_wall_s=round(total_execution_wall_s, 3),
         cycles_completed=cycles_completed,
-        workload_prompts_sha256=prompts_digest,
+        workload_spec_sha256=workload_id,
+        canonical_trace_sha256=canonical_trace_digest,
+        raw_trace_sha256=raw_trace_digest,
+        workload_prompts_sha256=raw_trace_digest,
         cold_control_input_mode=cold_input_mode,
         warm_cache_hit_ratio=warm_cache_hit_ratio,
         overall_cold_ttft_ms=_quantiles(overall_cold_ttfts),
@@ -2755,10 +2871,13 @@ def _evaluate_endurance_gates(
         )
     )
 
-    # APC-01 & APC-02: required mode MUST observe reported cache telemetry AND real cache reuse.
+    # APC-01 & APC-02: required mode MUST observe reported cache telemetry (warm + cold control)
+    # AND real cache reuse.
     if plan.apc_mode == "required":
         cache_telem_ok = all(
-            s.pressure_evidence.cache_telemetry_present for s in series_results.values()
+            s.pressure_evidence.cache_telemetry_present
+            and s.pressure_evidence.cold_control_cache_telemetry_present
+            for s in series_results.values()
         )
         cases.append(
             GateCaseResult(
@@ -2768,7 +2887,10 @@ def _evaluate_endurance_gates(
                 reason=(
                     ""
                     if cache_telem_ok
-                    else "APC-01: apc_mode=required missing warm cached_tokens telemetry."
+                    else (
+                        "APC-01: apc_mode=required missing warm or cold-control "
+                        "cached_tokens telemetry."
+                    )
                 ),
             )
         )
@@ -2843,6 +2965,7 @@ def _evaluate_endurance_gates(
 
     complete_ok = all(
         (not s.partial_run)
+        and s.duration_satisfied
         and all(p in s.phases and s.phases[p].completed for p in PHASE_ORDER)
         and s.sample_counts.timeouts == 0
         for s in series_results.values()
@@ -2853,31 +2976,36 @@ def _evaluate_endurance_gates(
             kind="endurance_completeness",
             passed=complete_ok,
             reason=(
-                "" if complete_ok else "Partial run, incomplete phase, or request timeout detected."
+                ""
+                if complete_ok
+                else (
+                    "Partial run, unmet endurance_duration_s, incomplete phase, "
+                    "or request timeout detected."
+                )
             ),
         )
     )
 
-    # Resource budget gate (P1-1: missing GPU telemetry blocks certification when cap is set)
+    # Resource budget gate (P1-1: missing OR partial GPU telemetry across phases blocks cert)
     res_status: Literal["unconfigured", "compliant", "violated", "telemetry_unavailable"] = (
         "unconfigured"
     )
     mem_violation_reason = ""
     if plan.budgets.max_gpu_memory_mb is not None:
+        all_phase_objs = [p for s in series_results.values() for p in s.phases.values()]
         peaks = [
             p.telemetry.peak_gpu_memory_used_mb
-            for s in series_results.values()
-            for p in s.phases.values()
+            for p in all_phase_objs
             if p.telemetry is not None and p.telemetry.peak_gpu_memory_used_mb is not None
         ]
-        if not peaks:
-            res_status = "telemetry_unavailable"
-        elif max(peaks) > plan.budgets.max_gpu_memory_mb:
+        if peaks and max(peaks) > plan.budgets.max_gpu_memory_mb:
             res_status = "violated"
             mem_violation_reason = (
                 f"peak GPU memory {max(peaks):.1f} MiB > "
                 f"budget {plan.budgets.max_gpu_memory_mb:.1f} MiB"
             )
+        elif not all_phase_objs or len(peaks) < len(all_phase_objs):
+            res_status = "telemetry_unavailable"
         else:
             res_status = "compliant"
     cases.append(

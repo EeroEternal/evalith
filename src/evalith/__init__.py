@@ -59,9 +59,11 @@ from evalith.endurance import (
 )
 from evalith.endurance_compare import (
     CacheStateComparisonResult,
+    EnduranceCertificationReceiptV1,
     EnduranceComparisonPolicy,
     EnduranceComparisonVerdictV1,
     PairedEnduranceRun,
+    build_endurance_certification_receipt,
     compare_clean_start_vs_preloaded,
     compare_endurance_runs,
     render_endurance_comparison_markdown,
@@ -107,6 +109,7 @@ __all__ = [
     "DecodeStallAlert",
     "DeployProfileSpec",
     "EnduranceBudgets",
+    "EnduranceCertificationReceiptV1",
     "EnduranceComparisonPolicy",
     "EnduranceComparisonVerdictV1",
     "EndurancePlan",
@@ -138,6 +141,7 @@ __all__ = [
     "VerdictStatus",
     "analyze_ledger",
     "bootstrap_gain_ci",
+    "build_endurance_certification_receipt",
     "builtin_endurance_profile",
     "calibrate_incumbent_noise_floor",
     "capture_logprob_fingerprint",
