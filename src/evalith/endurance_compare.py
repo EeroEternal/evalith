@@ -326,11 +326,44 @@ def verify_endurance_certification_receipt(
             for idx, (rec_e, arch_e) in enumerate(
                 zip(recomputed.ab_ba_evidence, cert.ab_ba_evidence, strict=True)
             ):
+                if rec_e.order != arch_e.order:
+                    errors.append(f"pair[{idx}] order mismatch ({rec_e.order} != {arch_e.order})")
+                if rec_e.candidate_run_id != arch_e.candidate_run_id:
+                    errors.append(
+                        f"pair[{idx}] candidate_run_id mismatch "
+                        f"({rec_e.candidate_run_id} != {arch_e.candidate_run_id})"
+                    )
+                if rec_e.incumbent_run_id != arch_e.incumbent_run_id:
+                    errors.append(
+                        f"pair[{idx}] incumbent_run_id mismatch "
+                        f"({rec_e.incumbent_run_id} != {arch_e.incumbent_run_id})"
+                    )
+                if rec_e.candidate_content_sha256 != arch_e.candidate_content_sha256:
+                    errors.append(f"pair[{idx}] archived candidate_content_sha256 mismatch")
+                if rec_e.incumbent_content_sha256 != arch_e.incumbent_content_sha256:
+                    errors.append(f"pair[{idx}] archived incumbent_content_sha256 mismatch")
                 if (
-                    rec_e.candidate_content_sha256 != arch_e.candidate_content_sha256
-                    or rec_e.incumbent_content_sha256 != arch_e.incumbent_content_sha256
+                    arch_e.candidate_integrity_sha256
+                    and rec_e.candidate_integrity_sha256 != arch_e.candidate_integrity_sha256
                 ):
-                    errors.append(f"pair[{idx}] archived report digest mismatch")
+                    errors.append(f"pair[{idx}] archived candidate_integrity_sha256 mismatch")
+                if (
+                    arch_e.incumbent_integrity_sha256
+                    and rec_e.incumbent_integrity_sha256 != arch_e.incumbent_integrity_sha256
+                ):
+                    errors.append(f"pair[{idx}] archived incumbent_integrity_sha256 mismatch")
+                if (
+                    rec_e.candidate_started_epoch_s != arch_e.candidate_started_epoch_s
+                    or rec_e.candidate_finished_epoch_s != arch_e.candidate_finished_epoch_s
+                    or rec_e.incumbent_started_epoch_s != arch_e.incumbent_started_epoch_s
+                    or rec_e.incumbent_finished_epoch_s != arch_e.incumbent_finished_epoch_s
+                ):
+                    errors.append(f"pair[{idx}] archived execution timestamps mismatch")
+        if recomputed.certification_sha256 != cert.certification_sha256:
+            errors.append(
+                "archived certification_sha256 mismatch "
+                f"({recomputed.certification_sha256} != {cert.certification_sha256})"
+            )
     return len(errors) == 0, errors
 
 
@@ -554,14 +587,22 @@ def _compare_single_series(
                 )
         if not pair.incumbent.canonical_gates.passed or not pair.incumbent.endurance_gates.passed:
             compat_issues.append(f"pair[{idx}]: incumbent failed required correctness gates")
-        if (
-            not pair.incumbent.certification_eligible
-            and not pair.incumbent.manifest.diagnostic_only
-        ):
-            compat_issues.append(
-                f"pair[{idx}]: incumbent is not certification-eligible "
-                f"({'; '.join(pair.incumbent.certification_block_reasons) or 'ineligible'})"
-            )
+
+        # P1-2: Symmetrical certification_eligible check across BOTH candidate and incumbent.
+        for role, rep in (("candidate", pair.candidate), ("incumbent", pair.incumbent)):
+            if not rep.certification_eligible and not rep.manifest.diagnostic_only:
+                # Only treat as insufficiency (INCONCLUSIVE) when not already blocked by a hard
+                # gate failure (which takes priority as REJECTED for candidate).
+                if role == "incumbent":
+                    compat_issues.append(
+                        f"pair[{idx}]: incumbent is not certification-eligible "
+                        f"({'; '.join(rep.certification_block_reasons) or 'ineligible'})"
+                    )
+                elif rep.canonical_gates.passed and rep.endurance_gates.passed:
+                    insuff_issues.append(
+                        f"pair[{idx}]: candidate is not certification-eligible "
+                        f"({'; '.join(rep.certification_block_reasons) or 'ineligible'})"
+                    )
 
         c_ser = pair.candidate.series.get(series_name)
         i_ser = pair.incumbent.series.get(series_name)

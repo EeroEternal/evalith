@@ -2155,7 +2155,9 @@ def test_evolith_loads_endurance_certification_and_blocks_single_measurement_pai
         if str(evolith_src) not in sys.path:
             sys.path.insert(0, str(evolith_src))
         from evolith.core.evalith_receipt import (
+            ApprovedIncumbent,
             EvalithVerdictStatus,
+            TrustedAdmissionPolicy,
             adjudicate_endurance_certification,
             adjudicate_evalith_receipt,
             load_endurance_certification_receipt,
@@ -2178,13 +2180,20 @@ def test_evolith_loads_endurance_certification_and_blocks_single_measurement_pai
         cert_p.write_text(cert.model_dump_json(indent=2) + "\n", encoding="utf-8")
         loaded_cert = load_endurance_certification_receipt(cert_p, enforce_privacy=True)
         v_ok = adjudicate_endurance_certification(
-            loaded_cert, approved_incumbent_version="inc-v1"
+            loaded_cert,
+            approved_incumbent=ApprovedIncumbent(engine="zstep", version="inc-v1"),
+            admission_policy=TrustedAdmissionPolicy(approved_policy_sha256=cert.policy_sha256),
         )
         assert v_ok.status == EvalithVerdictStatus.ACCEPTED
 
+        # Missing approved_incumbent MUST return INCONCLUSIVE (never ACCEPTED!)
+        v_no_inc = adjudicate_endurance_certification(loaded_cert, approved_incumbent=None)
+        assert v_no_inc.status == EvalithVerdictStatus.INCONCLUSIVE
+
         # Unapproved incumbent MUST be REJECTED by Evolith!
         v_unapproved = adjudicate_endurance_certification(
-            loaded_cert, approved_incumbent_version="inc-other"
+            loaded_cert,
+            approved_incumbent=ApprovedIncumbent(engine="zstep", version="inc-other"),
         )
         assert v_unapproved.status == EvalithVerdictStatus.REJECTED
 
@@ -2291,3 +2300,67 @@ def test_sample_counts_change_content_digest(pass_canonical_gates):
     rep.series["tool_use"].sample_counts.warm_requests = 1
     new_digest = compute_report_content_sha256(rep)
     assert new_digest != orig_digest
+
+
+def test_archive_reverification_rejects_run_id_swap_and_candidate_ineligibility(
+    pass_canonical_gates,
+):
+    """P1-1 & P1-2: Swapped archived run_id fails verification; ineligible cand -> INCONCLUSIVE."""
+    pol = EnduranceComparisonPolicy(min_warm_samples_per_run=5)
+    inc_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc", seed=42
+    )
+    cand_ab = _make_run(
+        pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=55.0, version="cand", seed=42
+    )
+    cand_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=295.0, warm_ttft_ms=55.0, version="cand", seed=43
+    )
+    inc_ba = _make_run(
+        pass_canonical_gates, cold_ttft_ms=300.0, warm_ttft_ms=80.0, version="inc", seed=43
+    )
+    pairs = [
+        PairedEnduranceRun(order="AB", candidate=cand_ab, incumbent=inc_ab),
+        PairedEnduranceRun(order="BA", candidate=cand_ba, incumbent=inc_ba),
+    ]
+    cert = certify_endurance_runs(pairs, policy=pol)
+    assert cert.status == VerdictStatus.ACCEPTED
+
+    # P1-1: Replace run_id on an archived report and re-seal integrity -> MUST FAIL verification!
+    swapped_cand = _reseal(
+        cand_ab.model_copy(
+            update={"manifest": cand_ab.manifest.model_copy(update={"run_id": "swapped-run-id"})}
+        )
+    )
+    ok_swapped, errs_swapped = verify_endurance_certification_receipt(
+        cert,
+        pairs=[
+            PairedEnduranceRun(order="AB", candidate=swapped_cand, incumbent=inc_ab),
+            PairedEnduranceRun(order="BA", candidate=cand_ba, incumbent=inc_ba),
+        ],
+    )
+    assert ok_swapped is False
+    assert any("candidate_run_id mismatch" in e for e in errs_swapped)
+    assert any("archived certification_sha256 mismatch" in e for e in errs_swapped)
+
+    # P1-2: Candidate explicitly marked certification_eligible=False -> INCONCLUSIVE!
+    inelig_cand = _reseal(
+        cand_ab.model_copy(
+            update={
+                "certification_eligible": False,
+                "certification_block_reasons": ["ineligible"],
+            }
+        )
+    )
+    v_inelig = compare_endurance_runs(
+        [
+            PairedEnduranceRun(order="AB", candidate=inelig_cand, incumbent=inc_ab),
+            PairedEnduranceRun(order="BA", candidate=cand_ba, incumbent=inc_ba),
+        ],
+        policy=pol,
+    )
+    assert v_inelig.status == VerdictStatus.INCONCLUSIVE
+    assert any(
+        "candidate is not certification-eligible" in msg
+        for msg in v_inelig.series_verdicts["tool_use"].insufficiency_issues
+    )
