@@ -40,6 +40,8 @@ _DEFAULT_PROM_CANDIDATES: dict[str, tuple[str, ...]] = {
     "active_tail_evictions_total": (
         "zstep:apc_active_tail_evictions_total",
         "xengine:apc_active_tail_evictions_total",
+        "zstep:apc_evicted_unhit_leaves_total",
+        "xengine:apc_evicted_unhit_leaves_total",
         "apc_active_tail_evictions_total",
     ),
     "prefix_cache_queries_total": (
