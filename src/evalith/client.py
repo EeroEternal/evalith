@@ -27,6 +27,11 @@ class ChatCompletionResult:
     token_logprobs: list[dict[str, float]] = field(default_factory=list)
     tokens: list[str] = field(default_factory=list)
     error: str = ""
+    tool_calls: list[dict] = field(default_factory=list)
+    finish_reason: str = ""
+    reported_usage: bool = False
+    reported_cache: bool = False
+    stream_done: bool = False
 
     @property
     def combined_text(self) -> str:
@@ -93,7 +98,7 @@ class OpenAIEndpointClient:
 
     def chat_completion_messages(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict],
         *,
         max_tokens: int,
         temperature: float = 0.0,
@@ -101,6 +106,8 @@ class OpenAIEndpointClient:
         ignore_eos: bool = False,
         logprobs: bool = False,
         top_logprobs: int = 5,
+        tools: list[dict] | None = None,
+        enable_thinking: bool | None = None,
         continue_final_message: bool = False,
         add_generation_prompt: bool | None = None,
         extra_headers: dict[str, str] | None = None,
@@ -112,6 +119,13 @@ class OpenAIEndpointClient:
             "temperature": temperature,
             "stream": stream,
         }
+        if tools is not None:
+            if not stream:
+                raise ValueError("Tool probes require streaming")
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        if enable_thinking is not None:
+            payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
         if ignore_eos:
             payload["ignore_eos"] = True
         if logprobs:
@@ -169,6 +183,38 @@ class OpenAIEndpointClient:
                 error=str(exc),
             )
 
+    def probe_prompt_tokens(
+        self,
+        messages: list[dict],
+        *,
+        tools: list[dict] | None = None,
+        enable_thinking: bool | None = None,
+    ) -> int | None:
+        """Send a 1-token non-streaming probe to measure exact prompt token overhead."""
+        payload: dict[str, object] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "stream": False,
+        }
+        if tools is not None:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        if enable_thinking is not None:
+            payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+        req = urllib.request.Request(
+            f"{self.base_url}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=self._headers(),
+        )
+        t0 = time.perf_counter()
+        try:
+            res = self._execute_non_streaming(req, t0)
+        except Exception:
+            return None
+        return res.prompt_tokens if res.ok and res.prompt_tokens > 0 else None
+
     def _execute_non_streaming(
         self, req: urllib.request.Request, t0: float
     ) -> ChatCompletionResult:
@@ -211,15 +257,19 @@ class OpenAIEndpointClient:
         out_toks = 0
         cached = 0
         chunk_count = 0
+        calls: dict[int, dict] = {}
+        finish_reason = ""
+        done = reported_cache = False
 
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
             status = resp.status
             for raw in resp:
                 line = raw.decode("utf-8", errors="ignore").strip()
-                if not line.startswith("data: "):
+                if not line.startswith("data:"):
                     continue
-                payload_str = line[6:]
+                payload_str = line[5:].strip()
                 if payload_str == "[DONE]":
+                    done = True
                     break
                 data = json.loads(payload_str)
                 choices = data.get("choices") or []
@@ -227,7 +277,19 @@ class OpenAIEndpointClient:
                     delta = choices[0].get("delta") or {}
                     c_piece = delta.get("content") or ""
                     r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
-                    if c_piece or r_piece:
+                    finish_reason = choices[0].get("finish_reason") or finish_reason
+                    fragments = delta.get("tool_calls") or []
+                    for part in fragments:
+                        index = part.get("index", 0)
+                        call = calls.setdefault(index, {
+                            "id": "", "type": "", "function": {"name": "", "arguments": ""}
+                        })
+                        for key in ("id", "type"):
+                            if part.get(key):
+                                call[key] = part[key]
+                        for key in ("name", "arguments"):
+                            call["function"][key] += (part.get("function") or {}).get(key) or ""
+                    if c_piece or r_piece or fragments:
                         now = time.perf_counter()
                         if t_first is None:
                             t_first = now
@@ -245,10 +307,12 @@ class OpenAIEndpointClient:
                     out_toks = int(usage.get("completion_tokens", out_toks) or out_toks)
                     c_val = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
                     if c_val is not None:
+                        reported_cache = True
                         cached = int(c_val)
 
         t_end = time.perf_counter()
         wall_s = t_end - t0
+        reported_usage = out_toks > 0
         if out_toks == 0:
             out_toks = chunk_count
         ttft_ms = ((t_first or t_end) - t0) * 1000.0
@@ -264,6 +328,11 @@ class OpenAIEndpointClient:
             tpot_ms=tpot_ms,
             itl_ms=itl_ms,
             wall_s=wall_s,
+            tool_calls=[calls[i] for i in sorted(calls)],
+            finish_reason=finish_reason,
+            stream_done=done,
+            reported_usage=in_toks > 0 and reported_usage,
+            reported_cache=reported_cache,
             content="".join(content_parts),
             reasoning_content="".join(reasoning_parts),
         )
@@ -288,7 +357,11 @@ def _extract_choice_logprobs(choice: dict) -> tuple[list[str], list[dict[str, fl
         if item.get("logprob") is not None:
             m[tok] = float(item["logprob"])
         for alt in item.get("top_logprobs") or []:
-            if isinstance(alt, dict) and alt.get("token") is not None and alt.get("logprob") is not None:
+            if (
+                isinstance(alt, dict)
+                and alt.get("token") is not None
+                and alt.get("logprob") is not None
+            ):
                 m[str(alt["token"])] = float(alt["logprob"])
         top_maps.append(m)
     return tokens, top_maps

@@ -20,6 +20,10 @@ Evalith serves as the trusted evaluator ("裁判") separated from inference opti
 - **Safe Remote Docker Overlay Sandbox**: `evalith sandbox-run` inspects running containers, allocates strictly free GPUs (never touching occupied cards), mounts candidate repo diffs `:ro`, isolates Triton/Torch caches from `:ro` model volumes, and guarantees cleanup in `try/finally`.
 - **Frozen `Receipt v1` & Sanitized PR Reports**: Persists append-only sanitized JSON receipts (`evalith.receipt.v1`), adjudicates Candidate vs Incumbent & Competitor under deterministic regression rules, and renders privacy-scrubbed Markdown comparison tables.
 
+## Long-context agent benchmark
+
+[Run `evalith long-agent`](docs/long-agent.md) to test long-context recall, streamed tool calls, multi-turn prefix reuse and task completion latency on an OpenAI-compatible endpoint.
+
 ## Quickstart
 
 ```bash

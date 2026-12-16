@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from pathlib import Path
+from typing import Annotated
 
 import typer
 from rich.console import Console
@@ -33,7 +35,8 @@ from evalith.logprob_probe import (
     load_logprob_fingerprint,
     save_logprob_fingerprint,
 )
-from evalith.privacy import find_privacy_violations
+from evalith.long_agent import LongAgentPlan, run_long_agent
+from evalith.privacy import find_privacy_violations, sanitize_text
 from evalith.runner import run_suite_scenarios
 from evalith.schema import (
     AgentTraceSloSpec,
@@ -211,6 +214,94 @@ def run_cmd(
         markdown_out.write_text(md, encoding="utf-8")
     if verdict.status == VerdictStatus.REJECTED:
         raise typer.Exit(code=1)
+
+
+@app.command("long-agent")
+def long_agent_cmd(
+    output: Annotated[Path, typer.Option("--output", help="New JSON diagnostic report.")],
+    endpoint: Annotated[str, typer.Option("--endpoint", help="Base URL without /v1.")],
+    model: Annotated[str, typer.Option("--model")],
+    contexts: Annotated[
+        str, typer.Option("--contexts", help="Initial prompt token targets.")
+    ] = "8192,32768",
+    sessions: Annotated[
+        int, typer.Option("--sessions", help="Independent sessions per context.")
+    ] = 3,
+    concurrency: Annotated[int, typer.Option("--concurrency")] = 1,
+    hops: Annotated[int, typer.Option("--hops", help="Expected tool calls per session.")] = 3,
+    result_tokens: Annotated[
+        int, typer.Option("--result-tokens", help="Approximate notes per tool.")
+    ] = 256,
+    max_tokens: Annotated[int, typer.Option("--max-tokens", help="Per model response.")] = 512,
+    seed: Annotated[int, typer.Option("--seed")] = 42,
+    enable_thinking: Annotated[
+        bool | None,
+        typer.Option(
+            "--enable-thinking/--no-enable-thinking",
+            help="Optional chat_template_kwargs.enable_thinking toggle for reasoning models.",
+        ),
+    ] = None,
+    apc_mode: Annotated[
+        str,
+        typer.Option(
+            "--apc-mode",
+            help="APC policy: required (fail on miss), diagnostic (record misses), or off.",
+        ),
+    ] = "required",
+    shared_prefix: Annotated[
+        bool,
+        typer.Option(
+            "--shared-prefix/--no-shared-prefix",
+            help="Share the long archive prefix across sessions within each context tier.",
+        ),
+    ] = False,
+    engine: Annotated[str, typer.Option("--engine")] = "unknown",
+    version: Annotated[str, typer.Option("--version")] = "unknown",
+    hardware: Annotated[str, typer.Option("--hardware")] = "unknown",
+    api_key: Annotated[str | None, typer.Option("--api-key", envvar="EVALITH_API_KEY")] = None,
+) -> None:
+    """Run mandatory gates, then long-context retrieval and multi-turn tool use."""
+    try:
+        plan = LongAgentPlan(
+            contexts=tuple(int(n) for n in contexts.split(",")),
+            sessions=sessions,
+            concurrency=concurrency,
+            hops=hops,
+            result_tokens=result_tokens,
+            max_tokens=max_tokens,
+            seed=seed,
+            enable_thinking=enable_thinking,
+            apc_mode=apc_mode,
+            shared_prefix=shared_prefix,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if output.exists():
+        raise typer.BadParameter("Use a new report path", param_hint="--output")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    client = OpenAIEndpointClient(endpoint, model, api_key=api_key)
+    report = run_long_agent(client, plan)
+    report.update(engine=engine, version=version, hardware=hardware)
+    for label in ("engine", "version", "hardware", "model"):
+        report[label] = sanitize_text(report[label])
+    with output.open("x", encoding="utf-8") as handle:
+        handle.write(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    if not report["passed"]:
+        console.print("[red]Long-agent failed. See failed_gates or session errors in report.[/red]")
+        raise typer.Exit(code=1)
+    for tier in report["tiers"]:
+        stats = tier["summary"]
+        tpot_p50 = stats["tpot_ms"]["p50"] if stats["tpot_ms"] else 0.0
+        tpot_p95 = stats["tpot_ms"]["p95"] if stats["tpot_ms"] else 0.0
+        console.print(
+            f"{tier['context']} tokens | P50 first/follow-up TTFT "
+            f"{stats['first_ttft_ms']['p50']:.1f}/{stats['followup_ttft_ms']['p50']:.1f} ms | "
+            f"TPOT P50/P95 {tpot_p50:.2f}/{tpot_p95:.2f} ms | "
+            f"Output TPS {stats['output_tps']:.2f} | "
+            f"follow-up cache {stats['followup_cache_ratio']:.1%} "
+            f"(misses={stats['cache_miss_turns']}) | "
+            f"{stats['completed_tasks_per_min']:.2f} tasks/min"
+        )
 
 
 @app.command("agent-trace")
