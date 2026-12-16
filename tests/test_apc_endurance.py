@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -1014,6 +1015,8 @@ def test_cli_endurance_http_end_to_end_and_evolith_receipt(tmp_path: Path):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
+        tested_patch = tmp_path / "fixture.patch"
+        tested_patch.write_bytes(b"fixture changes")
         out_path = tmp_path / "endurance_smoke.json"
         receipt_path = tmp_path / "evolith_receipt.json"
         ledger_path = tmp_path / "ledger.jsonl"
@@ -1038,6 +1041,10 @@ def test_cli_endurance_http_end_to_end_and_evolith_receipt(tmp_path: Path):
                 "zstep",
                 "--version",
                 "wave35-test",
+                "--tested-patch",
+                str(tested_patch),
+                "--apc-eviction-policy",
+                "2q",
                 "--hardware",
                 "sm120-8x5090",
                 "--tp-size",
@@ -1054,6 +1061,9 @@ def test_cli_endurance_http_end_to_end_and_evolith_receipt(tmp_path: Path):
         )
         assert res.exit_code == 0, res.output
         assert out_path.is_file() and receipt_path.is_file() and ledger_path.is_file()
+        flags = endurance.load_endurance_report(out_path).manifest.fingerprint.extra_flags
+        assert flags["patch_sha256"] == hashlib.sha256(tested_patch.read_bytes()).hexdigest()
+        assert flags["apc_eviction_policy"] == "2q"
 
         # Append-only guard refuses overwriting existing --output path
         res_overwrite = runner.invoke(
@@ -2448,3 +2458,51 @@ def test_sglang_prometheus_usage_and_cold_system_isolation(pass_canonical_gates)
         and "Cold Baseline Isolation" in msgs[0]["content"]
     ]
     assert len(set(p1_sys)) >= 2
+
+
+@pytest.mark.parametrize("field", ["patch_sha256", "apc_eviction_policy"])
+def test_replicates_cannot_change_artifact_or_policy(pass_canonical_gates, field):
+    def run(side, seed):
+        return _make_run(pass_canonical_gates, cold_ttft_ms=300, version=side,
+                         warm_ttft_ms=60 if side == "cand" else 80, seed=seed)
+
+    a, b = run("inc", 42), run("cand", 42)
+    c, d = run("cand", 43), run("inc", 43)
+    c.manifest.fingerprint.extra_flags[field] = "f" * 64 if field == "patch_sha256" else "2q"
+    c.manifest.content_sha256 = compute_report_content_sha256(c)
+    c.manifest.integrity_sha256 = compute_report_integrity_sha256(c)
+    cert = certify_endurance_runs([
+        PairedEnduranceRun(order="AB", candidate=b, incumbent=a),
+        PairedEnduranceRun(order="BA", candidate=c, incumbent=d),
+    ], policy=EnduranceComparisonPolicy(min_warm_samples_per_run=5))
+    assert cert.status == VerdictStatus.INCONCLUSIVE
+    assert any("changed artifact" in reason for reason in cert.verdict.reasons)
+
+
+def test_wave36b_matrix_rejects_mixed_builds(tmp_path, pass_canonical_gates):
+    import runpy
+
+    matrix = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/wave36b.py"))
+    for cell, (hardware, engine, policy) in matrix["CELLS"].items():
+        report = _make_run(pass_canonical_gates, cold_ttft_ms=300, warm_ttft_ms=60,
+                           diagnostic_only=True)
+        report.plan = builtin_endurance_profile("agent_4x64k")
+        report.plan.diagnostic_only = True
+        report.series["tool_use"].workload_spec_sha256 = report.plan.workload_id()
+        fp = report.manifest.fingerprint
+        fp.hardware, fp.engine, fp.tp_size = hardware, engine, 8
+        if policy:
+            fp.extra_flags["apc_eviction_policy"] = policy
+        report.manifest.content_sha256 = compute_report_content_sha256(report)
+        report.manifest.integrity_sha256 = compute_report_integrity_sha256(report)
+        (tmp_path / f"{cell}.json").write_text(report.model_dump_json())
+    summary = matrix["summarize"](tmp_path)
+    assert summary["diagnostic_only"] and len(summary["cells"]) == 6
+    path = tmp_path / "6000d-2q.json"
+    report = endurance.load_endurance_report(path)
+    report.manifest.fingerprint.version = "different"
+    report.manifest.content_sha256 = compute_report_content_sha256(report)
+    report.manifest.integrity_sha256 = compute_report_integrity_sha256(report)
+    path.write_text(report.model_dump_json())
+    with pytest.raises(ValueError, match="build mismatch"):
+        matrix["summarize"](tmp_path)

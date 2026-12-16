@@ -500,8 +500,8 @@ def _compare_single_series(
 
     seen_run_ids: dict[str, str] = {}
     seen_content_digests: dict[str, str] = {}
-    cand_identities: set[tuple[str, str]] = set()
-    inc_identities: set[tuple[str, str]] = set()
+    cand_identities: set[str] = set()
+    inc_identities: set[str] = set()
     all_intervals: list[tuple[float, float, str]] = []
 
     for idx, pair in enumerate(pairs):
@@ -551,18 +551,12 @@ def _compare_single_series(
             if 0.0 < st < en:
                 all_intervals.append((st, en, label))
 
-        cand_identities.add(
-            (
-                pair.candidate.manifest.fingerprint.engine,
-                pair.candidate.manifest.fingerprint.version,
-            )
-        )
-        inc_identities.add(
-            (
-                pair.incumbent.manifest.fingerprint.engine,
-                pair.incumbent.manifest.fingerprint.version,
-            )
-        )
+        for report, identities in (
+            (pair.candidate, cand_identities),
+            (pair.incumbent, inc_identities),
+        ):
+            identity = report.manifest.fingerprint.model_dump(mode="json")
+            identities.add(json.dumps(identity, sort_keys=True))
 
         compat_issues.extend(
             f"pair[{idx}]: {msg}" for msg in _check_pair_compatibility(pair, policy)
@@ -727,11 +721,11 @@ def _compare_single_series(
 
     if len(cand_identities) > 1:
         compat_issues.append(
-            f"inconsistent candidate versions across pairs: {sorted(cand_identities)}"
+            "inconsistent candidate versions across pairs or changed artifact/configuration"
         )
     if len(inc_identities) > 1:
         compat_issues.append(
-            f"inconsistent incumbent versions across pairs: {sorted(inc_identities)}"
+            "inconsistent incumbent versions across pairs or changed artifact/configuration"
         )
 
     if len(pairs) < policy.min_ab_ba_pairs:

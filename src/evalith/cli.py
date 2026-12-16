@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from pathlib import Path
@@ -404,6 +405,14 @@ def endurance_cmd(
             ),
         ),
     ] = None,
+    tested_patch: Annotated[
+        Path | None,
+        typer.Option("--tested-patch", exists=True, dir_okay=False, readable=True,
+                     help="Exact patch used to build the isolated endpoint. Only its digest is recorded."),
+    ] = None,
+    apc_eviction_policy: Annotated[
+        str | None, typer.Option("--apc-eviction-policy", help="Record the server policy, without changing it.")
+    ] = None,
     skip_canonical_gates: Annotated[bool, typer.Option("--skip-canonical-gates")] = False,
     allow_inferred_apc: Annotated[bool, typer.Option("--allow-inferred-apc")] = False,
     metrics_url: Annotated[
@@ -517,12 +526,21 @@ def endurance_cmd(
         else (adapters[0] if adapters else NullTelemetryAdapter())
     )
 
+    flags: dict[str, str | int | float | bool] = {}
+    if tested_patch is not None:
+        patch = tested_patch.read_bytes()
+        if not patch.strip():
+            raise typer.BadParameter("Expected a nonempty patch", param_hint="--tested-patch")
+        flags["patch_sha256"] = hashlib.sha256(patch).hexdigest()
+    if apc_eviction_policy is not None:
+        flags["apc_eviction_policy"] = sanitize_text(apc_eviction_policy)
     fp = EngineFingerprint(
         engine=sanitize_text(engine),
         version=sanitize_text(version),
         model=sanitize_text(model),
         hardware=sanitize_text(hardware),
         tp_size=tp_size,
+        extra_flags=flags,
     )
     report = run_endurance_benchmark(
         client,

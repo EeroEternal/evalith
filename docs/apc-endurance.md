@@ -194,3 +194,50 @@ Run the full test suite and bytecode compilation on intranet Linux:
 ```bash
 ./scripts/ci_linux.sh
 ```
+
+## Wave 36B isolated hardware matrix
+
+Use a separate fresh offline deployment for each cell. Pin the exact same model
+weights, tokenizer, chat template, output limits, APC settings, TP8, 256000
+model limit and 320000-token KV pool. Record the build, engine launch arguments,
+driver, clocks, model revision and GPU inventory alongside the reports.
+Disable speculative decoding for the common baseline unless all engines support
+the same mode. If an engine lacks the model or tool interface, record the
+capability gap and keep the matrix incomplete. Do not substitute another model.
+The client records declared hardware and policy. It cannot configure or attest
+to the running server. No reset, launch or shutdown command is issued.
+
+| Cell | Hardware | Server setting |
+|---|---|---|
+| 5090-lru | 8 RTX 5090 | zstep --apc-eviction-policy lru |
+| 6000d-lru | 8 RTX 6000D | zstep --apc-eviction-policy lru |
+| 6000d-2q | 8 RTX 6000D | zstep --apc-eviction-policy 2q |
+| 6000d-slru | 8 RTX 6000D | zstep --apc-eviction-policy slru |
+| 6000d-xengine | 8 RTX 6000D | XEngine with APC |
+| 6000d-sglang | 8 RTX 6000D | SGLang with APC |
+
+Run once per cell in an Evalith environment. Supply the isolated OpenAI endpoint,
+Prometheus metrics URL and JSON GPU telemetry URL. Use the same model ID and
+seed in every cell. Keep the cold control mode consistent. If using an isolated
+cold control, provision a fresh equivalent server for each run. The single-server
+fallback changes the cold prompt framing. Include --tested-patch for all four
+zstep runs when testing an unmerged patch, using the exact build input bytes.
+
+```bash
+export PYTHONPATH=src
+python -m evalith --help
+python scripts/wave36b.py run "$CELL" "$ROUND_DIR" --minutes 30 --seed 42 \
+  --endpoint "$ENDPOINT" --metrics-url "$METRICS_URL" \
+  --gpu-telemetry-url "$GPU_JSON_URL" --model "$MODEL_ID" --version "$BUILD_ID"
+python scripts/wave36b.py summary "$ROUND_DIR"
+```
+
+Use 60 for the longer run. Duration applies to Phase 6 only. Six serial cells
+require at least three or six hours plus setup and earlier phases. Preserve each
+failed attempt and use fresh paths for retries. The 4x64K preset estimates
+285184 aggregate tokens. The 4x74K pressure preset requires 326144 under these
+headroom rules and must run in a separate larger-capacity experiment.
+Review telemetry coverage, unexercised paths and actual token counts before
+interpreting results. Missing counters remain unavailable. These comparisons
+are diagnostic. Use separate non-diagnostic matched AB/BA runs against the
+approved incumbent for each policy before promotion.
