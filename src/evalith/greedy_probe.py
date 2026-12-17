@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from concurrent.futures import ThreadPoolExecutor
 
 from evalith.client import ChatCompletionResult, OpenAIEndpointClient
@@ -59,10 +60,14 @@ def repeat_probe(
 
     with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
         batches = [list(pool.map(sample, prompts)) for _ in range(repeats)]
+    digests: dict[str, set[str]] = {}
+    for batch in batches:
+        for text, row in zip(prompts, batch, strict=True):
+            digests.setdefault(text, set()).add(row["sha256"])
     failed = [
         i
-        for i, rows in enumerate(zip(*batches, strict=True))
-        if not all(row["complete"] for row in rows) or len({row["sha256"] for row in rows}) != 1
+        for i, text in enumerate(prompts)
+        if len(digests[text]) != 1 or any(not batch[i]["complete"] for batch in batches)
     ]
     return {
         "passed": not failed,
@@ -74,6 +79,86 @@ def repeat_probe(
             for i, row in enumerate(batch)
         ],
     }
+
+
+def _gap(reply: ChatCompletionResult, index: int) -> float | None:
+    if index >= len(reply.tokens):
+        return None
+    token = reply.tokens[index]
+    scores = reply.token_logprobs[index]
+    others = [value for key, value in scores.items() if key != token]
+    if not others:
+        return None
+    return scores[token] - max(others)
+
+
+def _valid_trace(reply: ChatCompletionResult) -> bool:
+    return (
+        reply.ok
+        and bool(reply.content.strip())
+        and 0 < reply.completion_tokens == len(reply.tokens) == len(reply.token_logprobs)
+        and all(
+            token and token in scores and all(math.isfinite(v) and v <= 0 for v in scores.values())
+            for token, scores in zip(reply.tokens, reply.token_logprobs, strict=True)
+        )
+    )
+
+
+def batch_divergence(
+    client: OpenAIEndpointClient,
+    prompt: str,
+    *,
+    companions: tuple[str, ...],
+    max_tokens: int = 128,
+    repeats: int = 3,
+) -> dict:
+    """Compare separate serial and concurrent non-streaming probes without logging text."""
+    prompts = (prompt, *companions)
+    if not companions or repeats < 1 or max_tokens < 1 or any(not s.strip() for s in prompts):
+        raise ValueError("Need concurrent prompts, a positive token budget and positive repeats")
+
+    def sample(text: str) -> ChatCompletionResult:
+        return client.chat_completion_messages(
+            [{"role": "user", "content": text}],
+            temperature=0.0,
+            stream=False,
+            enable_thinking=False,
+            max_tokens=max_tokens,
+            logprobs=True,
+            top_logprobs=2,
+        )
+
+    references = {text: sample(text) for text in dict.fromkeys(prompts)}
+    failures = []
+    with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+        for repeat in range(repeats):
+            for i, result in enumerate(pool.map(sample, prompts)):
+                ref = references[prompts[i]]
+                row = {"repeat_index": repeat, "prompt_index": i}
+                if not _valid_trace(ref) or not _valid_trace(result):
+                    failures.append(dict(row, reason="incomplete_trace"))
+                    continue
+                if ref.tokens == result.tokens:
+                    if (ref.content, ref.reasoning_content) != (
+                        result.content, result.reasoning_content
+                    ):
+                        failures.append(dict(row, reason="text_mismatch"))
+                    continue
+                idx = next(
+                    (k for k, (a, b) in enumerate(zip(ref.tokens, result.tokens, strict=False))
+                     if a != b),
+                    min(len(ref.tokens), len(result.tokens)),
+                )
+                failures.append(
+                    dict(
+                        row,
+                        reason="token_mismatch",
+                        first_token_index=idx,
+                        serial_logprob_gap=_gap(ref, idx),
+                        concurrent_logprob_gap=_gap(result, idx),
+                    )
+                )
+    return {"passed": not failures, "concurrency": len(prompts), "failures": failures}
 
 
 def tool_roundtrip(client: OpenAIEndpointClient) -> dict:
