@@ -243,6 +243,9 @@ class OpenAIEndpointClient:
             reasoning_content=str(msg.get("reasoning_content") or msg.get("reasoning") or ""),
             token_logprobs=token_logprobs,
             tokens=tokens,
+            reported_usage=in_toks > 0 and out_toks > 0,
+            finish_reason=choice.get("finish_reason") or "",
+            tool_calls=msg.get("tool_calls") or [],
         )
 
     def _execute_streaming(

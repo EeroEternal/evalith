@@ -73,3 +73,91 @@ def test_concurrent_probe_compares_each_prompt_across_batches() -> None:
     assert not result["passed"] and result["failed_prompt_indices"] == [1]
     assert [r["prompt_index"] for r in result["samples"]] == [0, 1, 0, 1]
     assert "second" not in str(result)
+
+
+def test_same_prompt_in_different_slots_must_agree() -> None:
+    client = Mock()
+    client.chat_completion_messages.side_effect = [OK, replace(OK, content="other")] * 2
+    result = repeat_probe(client, "same", repeats=2, companions=("same",))
+    assert not result["passed"]
+    assert result["failed_prompt_indices"] == [0, 1]
+
+
+def test_serial_comparison_locates_first_divergence_without_text() -> None:
+    from evalith.greedy_probe import batch_divergence
+
+    a = replace(
+        OK,
+        tokens=["private", "foo"],
+        token_logprobs=[{"private": -0.3}, {"foo": -0.69, "bar": -0.69}],
+    )
+    b = replace(
+        a,
+        tokens=["private", "bar"],
+        token_logprobs=[{"private": -0.3}, {"foo": -0.75, "bar": -0.5}],
+    )
+    client = Mock()
+    for other, reason in [
+        (b, "token_mismatch"),
+        (replace(a, reported_usage=False), "incomplete_trace"),
+        (replace(a, finish_reason=""), "incomplete_trace"),
+        (replace(a, finish_reason="content_filter"), "incomplete_trace"),
+        (replace(a, finish_reason="length"), "finish_reason_mismatch"),
+        (replace(a, tool_calls=[{}]), "incomplete_trace"),
+        (replace(a, tokens=[]), "incomplete_trace"),
+        (replace(a, content="different"), "text_mismatch"),
+        (replace(a, token_logprobs=[{}, {}]), "incomplete_trace"),
+        (replace(a, token_logprobs=[{"private": float("nan")}, {}]), "incomplete_trace"),
+    ]:
+        client.chat_completion_messages.side_effect = [a, other, other]
+        result = batch_divergence(client, "secret", companions=("secret",), repeats=1)
+        assert not result["passed"]
+        assert len(result["failures"]) == 2
+        assert result["failures"][0]["reason"] == reason
+        if reason == "token_mismatch":
+            assert result["failures"][0]["first_token_index"] == 1
+            assert result["failures"][0]["serial_logprob_gap"] == 0
+            assert result["failures"][0]["concurrent_logprob_gap"] == 0.25
+        assert all(x not in str(result) for x in ["private", "foo", "bar", "secret"])
+    client.chat_completion_messages.side_effect = [a] * 3
+    assert batch_divergence(client, "secret", companions=("secret",), repeats=1)["passed"]
+
+
+def test_serial_probe_rejects_missing_companions_before_request() -> None:
+    from typer.testing import CliRunner
+
+    from evalith.cli import app
+
+    result = CliRunner().invoke(
+        app, ["greedy-probe", "unused", "model", "text", "--compare-serial"]
+    )
+    assert result.exit_code == 2
+    assert "companion" in result.output
+
+
+def test_non_streaming_probe_preserves_completion_metadata(monkeypatch) -> None:
+    import io
+    import json
+
+    from evalith.client import OpenAIEndpointClient
+
+    def respond(request, **kwargs):
+        data = {
+            "choices": [{
+                "message": {"content": "x", "tool_calls": [{"id": "call"}]},
+                "finish_reason": "tool_calls",
+            }],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 1},
+        }
+        response = io.BytesIO(json.dumps(data).encode())
+        response.status = 200
+        return response
+
+    monkeypatch.setattr("urllib.request.urlopen", respond)
+    client = OpenAIEndpointClient("https://example.invalid", "model")
+    result = client.chat_completion_messages(
+        [{"role": "user", "content": "test"}], stream=False, max_tokens=8
+    )
+    assert result.reported_usage
+    assert result.finish_reason == "tool_calls"
+    assert result.tool_calls == [{"id": "call"}]

@@ -114,17 +114,24 @@ def greedy_probe_cmd(
     repeats: int = 3,
     max_tokens: int = 128,
     tools: bool = False,
+    compare_serial: bool = False,
     companion: Annotated[list[str] | None, typer.Option(help="Concurrent prompt, repeatable")] = None,
     api_key: Annotated[str | None, typer.Option(envvar="EVALITH_API_KEY")] = None,
 ) -> None:
     """Compare repeated streamed replies and optionally exercise a two-turn tool call."""
-    from evalith.greedy_probe import repeat_probe, tool_roundtrip
+    from evalith.greedy_probe import batch_divergence, repeat_probe, tool_roundtrip
 
     client = OpenAIEndpointClient(endpoint, model, api_key=api_key)
+    if compare_serial and not companion:
+        raise typer.BadParameter("--compare-serial requires at least one --companion")
     probe_result = repeat_probe(
         client, prompt, repeats=repeats, max_tokens=max_tokens, companions=tuple(companion or ())
     )
     report = {"greedy": probe_result}
+    if compare_serial:
+        report["batch_divergence"] = batch_divergence(
+            client, prompt, companions=tuple(companion or ()), repeats=repeats, max_tokens=max_tokens
+        )
     if tools:
         report["tools"] = tool_roundtrip(client)
     typer.echo(json.dumps(report, indent=2, allow_nan=False))

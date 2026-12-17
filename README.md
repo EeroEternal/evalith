@@ -110,3 +110,20 @@ evalith scrub-check baselines/
 - `src/evalith/privacy.py` — RFC1918 IP, internal registry, credential, and host-path scrubber.
 - `baselines/` — Git-tracked, `scrub-check`-protected official baseline `ReceiptV1` artifacts and comparison reports. Full long-term archive lives in Google Drive (`evalith-archive`: https://drive.google.com/drive/folders/1uxn9NlR6BYLoSApHeFpLgfS0Gctj9IEO).
 - `skills/evalith/SKILL.md` — Agent skill for standardized gain verification.
+
+## Diagnose batch-dependent greedy drift
+
+```bash
+evalith greedy-probe "$ENDPOINT" "$MODEL" "$PROMPT" \
+  --companion "$PROMPT" --companion "$OTHER_PROMPT" --compare-serial --repeats 4
+```
+
+The streaming probe checks repeated outputs across slots for every distinct prompt.
+With `--compare-serial`, a second pass requests non-streaming token log probabilities.
+It obtains one isolated reference per distinct prompt and compares each concurrent
+response against the matching reference. The report includes zero-based request and
+token indices plus the chosen token's log probability minus the best reported
+alternative's log probability. A missing alternative yields a null gap. Incomplete
+token traces, missing usage, tool calls and differing finish reasons fail the
+comparison. Only stop and length are valid finish reasons. Request concurrency does not guarantee that the
+server schedules all requests in one GPU batch.
