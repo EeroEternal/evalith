@@ -80,6 +80,18 @@ app = typer.Typer(
 console = Console()
 
 
+@app.command("package-replay")
+def package_replay_cmd(
+    observations: Path, workload: Path, tokenizer: Path, candidate: Path, output: Path
+) -> None:
+    """Hash measured inputs and write a new replay sidecar, including failed runs."""
+    from evalith.replay import package_replay
+
+    receipt = package_replay(observations, workload, tokenizer, candidate)
+    with output.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(receipt, sort_keys=True) + "\n")
+
+
 @app.command("suites")
 def suites_cmd() -> None:
     """List built-in declarative benchmark & gate suites."""
@@ -92,6 +104,32 @@ def suites_cmd() -> None:
         spec = load_suite(sid)
         table.add_row(sid, str(len(spec.gates)), str(len(spec.scenarios)), spec.description)
     console.print(table)
+
+
+@app.command("greedy-probe")
+def greedy_probe_cmd(
+    endpoint: str,
+    model: str,
+    prompt: str,
+    repeats: int = 3,
+    max_tokens: int = 128,
+    tools: bool = False,
+    companion: Annotated[list[str] | None, typer.Option(help="Concurrent prompt, repeatable")] = None,
+    api_key: Annotated[str | None, typer.Option(envvar="EVALITH_API_KEY")] = None,
+) -> None:
+    """Compare repeated streamed replies and optionally exercise a two-turn tool call."""
+    from evalith.greedy_probe import repeat_probe, tool_roundtrip
+
+    client = OpenAIEndpointClient(endpoint, model, api_key=api_key)
+    probe_result = repeat_probe(
+        client, prompt, repeats=repeats, max_tokens=max_tokens, companions=tuple(companion or ())
+    )
+    report = {"greedy": probe_result}
+    if tools:
+        report["tools"] = tool_roundtrip(client)
+    typer.echo(json.dumps(report, indent=2, allow_nan=False))
+    if not all(probe["passed"] for probe in report.values()):
+        raise typer.Exit(code=1)
 
 
 @app.command("gate")
