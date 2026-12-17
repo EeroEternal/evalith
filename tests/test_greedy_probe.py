@@ -99,6 +99,11 @@ def test_serial_comparison_locates_first_divergence_without_text() -> None:
     client = Mock()
     for other, reason in [
         (b, "token_mismatch"),
+        (replace(a, reported_usage=False), "incomplete_trace"),
+        (replace(a, finish_reason=""), "incomplete_trace"),
+        (replace(a, finish_reason="content_filter"), "incomplete_trace"),
+        (replace(a, finish_reason="length"), "finish_reason_mismatch"),
+        (replace(a, tool_calls=[{}]), "incomplete_trace"),
         (replace(a, tokens=[]), "incomplete_trace"),
         (replace(a, content="different"), "text_mismatch"),
         (replace(a, token_logprobs=[{}, {}]), "incomplete_trace"),
@@ -128,3 +133,31 @@ def test_serial_probe_rejects_missing_companions_before_request() -> None:
     )
     assert result.exit_code == 2
     assert "companion" in result.output
+
+
+def test_non_streaming_probe_preserves_completion_metadata(monkeypatch) -> None:
+    import io
+    import json
+
+    from evalith.client import OpenAIEndpointClient
+
+    def respond(request, **kwargs):
+        data = {
+            "choices": [{
+                "message": {"content": "x", "tool_calls": [{"id": "call"}]},
+                "finish_reason": "tool_calls",
+            }],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 1},
+        }
+        response = io.BytesIO(json.dumps(data).encode())
+        response.status = 200
+        return response
+
+    monkeypatch.setattr("urllib.request.urlopen", respond)
+    client = OpenAIEndpointClient("https://example.invalid", "model")
+    result = client.chat_completion_messages(
+        [{"role": "user", "content": "test"}], stream=False, max_tokens=8
+    )
+    assert result.reported_usage
+    assert result.finish_reason == "tool_calls"
+    assert result.tool_calls == [{"id": "call"}]

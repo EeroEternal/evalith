@@ -95,6 +95,9 @@ def _gap(reply: ChatCompletionResult, index: int) -> float | None:
 def _valid_trace(reply: ChatCompletionResult) -> bool:
     return (
         reply.ok
+        and reply.reported_usage
+        and reply.finish_reason in ("length", "stop")
+        and not reply.tool_calls
         and bool(reply.content.strip())
         and 0 < reply.completion_tokens == len(reply.tokens) == len(reply.token_logprobs)
         and all(
@@ -143,6 +146,8 @@ def batch_divergence(
                         result.content, result.reasoning_content
                     ):
                         failures.append(dict(row, reason="text_mismatch"))
+                    elif ref.finish_reason != result.finish_reason:
+                        failures.append(dict(row, reason="finish_reason_mismatch"))
                     continue
                 idx = next(
                     (k for k, (a, b) in enumerate(zip(ref.tokens, result.tokens, strict=False))

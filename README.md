@@ -124,5 +124,6 @@ It obtains one isolated reference per distinct prompt and compares each concurre
 response against the matching reference. The report includes zero-based request and
 token indices plus the chosen token's log probability minus the best reported
 alternative's log probability. A missing alternative yields a null gap. Incomplete
-token traces fail the comparison. Request concurrency does not guarantee that the
+token traces, missing usage, tool calls and differing finish reasons fail the
+comparison. Only stop and length are valid finish reasons. Request concurrency does not guarantee that the
 server schedules all requests in one GPU batch.
