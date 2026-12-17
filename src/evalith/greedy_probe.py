@@ -45,6 +45,8 @@ def repeat_probe(
         return {
             "sha256": hashlib.sha256(payload).hexdigest(),
             "complete": _complete(reply)
+            and reply.finish_reason in {"stop", "length"}
+            and reply.completion_tokens <= max_tokens
             and bool(reply.content.strip())
             and not reply.tool_calls,
             "output_tokens": reply.completion_tokens,
