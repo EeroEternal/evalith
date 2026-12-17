@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import socket
@@ -24,7 +25,7 @@ class RemoteHostConfig:
     control_path: str | None = None
 
 
-def parse_occupied_gpu_ids(env_lines: str) -> set[int]:
+def parse_occupied_gpu_ids(env_lines: str, *, total_gpus: int | None = None) -> set[int]:
     """Parse GPU indices occupied by running containers from `docker inspect` env output."""
     occupied: set[int] = set()
     for raw_line in env_lines.splitlines():
@@ -41,12 +42,28 @@ def parse_occupied_gpu_ids(env_lines: str) -> set[int]:
         ):
             if line.startswith(prefix):
                 val = line[len(prefix) :].strip()
-                if not val or val.lower() in ("none", "void", "all"):
+                if not val or val.lower() in ("none", "void"):
                     continue
                 for part in val.split(","):
                     tok = part.strip()
-                    if tok.isdigit():
-                        occupied.add(int(tok))
+                    if not tok.isdecimal():
+                        if total_gpus is None:
+                            raise RuntimeError("Cannot resolve GPU allocation without inventory")
+                        return set(range(total_gpus))
+                    occupied.add(int(tok))
+    return occupied
+
+
+def occupied_from_inventory(lines: str, total_gpus: int) -> set[int]:
+    occupied = parse_occupied_gpu_ids(lines, total_gpus=total_gpus)
+    for line in lines.splitlines():
+        if not line.startswith("requests="):
+            continue
+        for request in json.loads(line.removeprefix("requests=")) or []:
+            ids = request.get("DeviceIDs")
+            if not ids or any(not i.isdecimal() for i in ids):
+                return set(range(total_gpus))
+            occupied.update(map(int, ids))
     return occupied
 
 
@@ -59,7 +76,10 @@ def select_free_gpus(
 ) -> list[int]:
     """Deterministically select `needed` strictly free GPUs without touching occupied cards."""
     candidates = allowed_gpu_ids if allowed_gpu_ids is not None else list(range(total_gpus))
-    free = [gpu for gpu in candidates if 0 <= gpu < total_gpus and gpu not in occupied_gpus]
+    free = [
+        gpu for gpu in dict.fromkeys(candidates)
+        if 0 <= gpu < total_gpus and gpu not in occupied_gpus
+    ]
     if len(free) < needed:
         raise RuntimeError(
             f"Insufficient free GPUs: need {needed}, free={free}, occupied={sorted(occupied_gpus)}"
@@ -282,12 +302,14 @@ class RemoteDockerSandbox:
 
     def _detect_occupied_gpus(self) -> set[int]:
         script = (
-            'for c in $(docker ps --format "{{.Names}}"); do '
-            'docker inspect -f "{{range .Config.Env}}{{println .}}{{end}}" "$c"; '
-            "done"
+            "set -eo pipefail; ids=$(docker ps -q); for c in $ids; do "
+            "docker inspect -f 'requests={{json .HostConfig.DeviceRequests}}"
+            "{{println}}{{range .Config.Env}}{{println .}}{{end}}' "
+            '"$c" | sed -n -E '
+            "'/^(requests|(CUDA|NVIDIA|HIP|ROCR|HGGC|ASCEND_RT)_VISIBLE_DEVICES)=/p'; done"
         )
-        proc = self._ssh(script, check=True)
-        return parse_occupied_gpu_ids(proc.stdout)
+        proc = self._ssh("bash -c " + shlex.quote(script), check=True)
+        return occupied_from_inventory(proc.stdout, self.profile.total_host_gpus)
 
     def _upload_overlays(self, rel_paths: list[str]) -> None:
         assert self.overlay_repo is not None

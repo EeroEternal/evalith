@@ -164,3 +164,23 @@ def test_sm120_docker_gpus_and_ssh_tunnel_cmd() -> None:
     assert "127.0.0.1:28192:127.0.0.1:18192" in tunnel
     assert "60001" in tunnel
     assert tunnel[-1] == "bench@gpu.example.invalid"
+
+
+@pytest.mark.parametrize("inventory", [
+    "NVIDIA_VISIBLE_DEVICES=all",
+    "CUDA_VISIBLE_DEVICES=GPU-unknown",
+    'requests=[{"Count":-1,"DeviceIDs":null}]',
+    'requests=[{"Count":2,"DeviceIDs":[]}]',
+])
+def test_unresolved_or_all_devices_are_unavailable(inventory: str) -> None:
+    from evalith.deploy import occupied_from_inventory
+
+    assert occupied_from_inventory(inventory, 8) == set(range(8))
+
+
+def test_docker_ids_and_environment_are_combined() -> None:
+    from evalith.deploy import occupied_from_inventory
+
+    assert occupied_from_inventory(
+        'requests=[{"DeviceIDs":["1","3"]}]\nCUDA_VISIBLE_DEVICES=2', 4
+    ) == {1, 2, 3}
