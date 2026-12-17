@@ -115,19 +115,48 @@ def greedy_probe_cmd(
     max_tokens: int = 128,
     tools: bool = False,
     compare_serial: bool = False,
+    reference: Annotated[Path | None, typer.Option(exists=True, dir_okay=False, readable=True)] = None,
     companion: Annotated[list[str] | None, typer.Option(help="Concurrent prompt, repeatable")] = None,
     api_key: Annotated[str | None, typer.Option(envvar="EVALITH_API_KEY")] = None,
 ) -> None:
     """Compare repeated streamed replies and optionally exercise a two-turn tool call."""
     from evalith.greedy_probe import batch_divergence, repeat_probe, tool_roundtrip
+    from evalith.greedy_reference import StableRun, compare_reference, workload_sha256
 
     client = OpenAIEndpointClient(endpoint, model, api_key=api_key)
     if compare_serial and not companion:
         raise typer.BadParameter("--compare-serial requires at least one --companion")
+    prompts = (prompt, *(companion or ()))
+    workload = workload_sha256(model, prompts, max_tokens, repeats)
+    if reference is not None:
+        reference_bytes = reference.read_bytes()
+        try:
+            previous = json.loads(reference_bytes)
+            if not all(section["passed"] is True for section in previous.values()):
+                raise ValueError("Reference contains a failed check")
+            baseline = StableRun.model_validate(previous["greedy"])
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise typer.BadParameter("Invalid or incomplete greedy reference") from None
+        if (
+            baseline.workload_sha256 != workload
+            or baseline.concurrency != len(prompts)
+            or baseline.repeats != repeats
+            or any(row.output_tokens > max_tokens for row in baseline.samples)
+        ):
+            raise typer.BadParameter("Greedy workload differs from reference")
     probe_result = repeat_probe(
         client, prompt, repeats=repeats, max_tokens=max_tokens, companions=tuple(companion or ())
     )
+    probe_result.update(workload_sha256=workload, repeats=repeats)
     report = {"greedy": probe_result}
+    if reference is not None:
+        comparison = (
+            compare_reference(baseline, StableRun.model_validate(probe_result))
+            if probe_result["passed"]
+            else {"passed": False, "reason": "candidate_failed"}
+        )
+        comparison["reference_sha256"] = hashlib.sha256(reference_bytes).hexdigest()
+        report["reference"] = comparison
     if compare_serial:
         report["batch_divergence"] = batch_divergence(
             client, prompt, companions=tuple(companion or ()), repeats=repeats, max_tokens=max_tokens

@@ -127,3 +127,21 @@ alternative's log probability. A missing alternative yields a null gap. Incomple
 token traces, missing usage, tool calls and differing finish reasons fail the
 comparison. Only stop and length are valid finish reasons. Request concurrency does not guarantee that the
 server schedules all requests in one GPU batch.
+
+## Check greedy outputs across builds
+
+Capture a trusted report before changing the server, then replay the same workload
+against the next build.
+
+```bash
+evalith greedy-probe "$BASE" "$MODEL" "$PROMPT" --companion "$SECOND" > reference.json
+evalith greedy-probe "$NEXT" "$MODEL" "$PROMPT" --companion "$SECOND" --reference reference.json
+```
+
+The reference must be a passing report produced with workload fingerprints.
+Keep the model name, prompt order, token budget and repetition count identical.
+The command checks the full streaming sample grid and exits with code 1 on drift,
+including stable differences between builds. Invalid references and mismatched
+workloads fail before inference. The digest identifies the supplied report but
+does not authenticate its origin. Protect local reports as sensitive data.
+Separate serial token and tool diagnostics are only run when requested.

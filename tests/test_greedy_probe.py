@@ -35,6 +35,9 @@ def test_greedy_repeat_requires_complete_matching_streams() -> None:
     ):
         client.chat_completion_messages.side_effect = [OK, replace(OK, **change)]
         assert not repeat_probe(client, "test", repeats=2)["passed"]
+    for bad in (replace(OK, finish_reason="tool_calls"), replace(OK, completion_tokens=129)):
+        client.chat_completion_messages.side_effect = [bad, bad]
+        assert not repeat_probe(client, "test", repeats=2)["passed"]
     with pytest.raises(ValueError):
         repeat_probe(client, "test", repeats=1)
 
