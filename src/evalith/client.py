@@ -9,6 +9,12 @@ import urllib.request
 from dataclasses import dataclass, field
 
 
+def validate_token_count(value: object) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError("Token usage must be a non-negative integer")
+    return value
+
+
 @dataclass(frozen=True)
 class ChatCompletionResult:
     """Measured timings, token usage, and extracted text for one chat completion call."""
@@ -253,15 +259,16 @@ class OpenAIEndpointClient:
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
         usage = data.get("usage") or {}
-        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0
-        out_toks = int(usage.get("completion_tokens", 0) or 0)
-        in_toks = int(usage.get("prompt_tokens", 0) or 0)
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        out_toks = validate_token_count(usage.get("completion_tokens", 0))
+        in_toks = validate_token_count(usage.get("prompt_tokens", 0))
         tokens, token_logprobs = _extract_choice_logprobs(choice)
         return ChatCompletionResult(
             ok=200 <= status < 300,
             status_code=status,
             prompt_tokens=in_toks,
-            cached_tokens=int(cached),
+            cached_tokens=validate_token_count(cached) if cached is not None else 0,
+            reported_cache=cached is not None,
             completion_tokens=out_toks,
             ttft_ms=wall_s * 1000.0,
             tpot_ms=(wall_s * 1000.0 / max(out_toks - 1, 1)) if out_toks > 1 else 0.0,
@@ -335,12 +342,12 @@ class OpenAIEndpointClient:
                             reasoning_parts.append(str(r_piece))
                 usage = data.get("usage")
                 if usage:
-                    in_toks = int(usage.get("prompt_tokens", in_toks) or in_toks)
-                    out_toks = int(usage.get("completion_tokens", out_toks) or out_toks)
+                    in_toks = validate_token_count(usage.get("prompt_tokens", in_toks))
+                    out_toks = validate_token_count(usage.get("completion_tokens", out_toks))
                     c_val = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
                     if c_val is not None:
                         reported_cache = True
-                        cached = int(c_val)
+                        cached = validate_token_count(c_val)
 
         t_end = time.perf_counter()
         wall_s = t_end - t0

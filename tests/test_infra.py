@@ -234,6 +234,13 @@ def test_repeatability():
     assert repeatability(p, t, [a, b])["divergent_requests"] == []
     with pytest.raises(ValueError, match="Duplicate run"):
         repeatability(p, t, [a, a])
+    row = b["samples"][1]
+    for field in ("prompt", "output", "cached"):
+        original = row[field]
+        row[field] = float(original)
+        with pytest.raises(ValueError, match="non-negative integer"):
+            repeatability(p, t, [a, b])
+        row[field] = original
     b["samples"][1]["content_sha256"] = sha(b"stale")
     assert repeatability(p, t, [a, b])["divergent_requests"] == ["c"]
     b["samples"].pop()
@@ -302,3 +309,30 @@ def test_required_stream(monkeypatch):
         and r.reported_usage
         and r.tool_calls[0]["function"]["arguments"] == '{"file":"file.py"}'
     )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("field", ["prompt_tokens", "completion_tokens", "cached_tokens"])
+@pytest.mark.parametrize("invalid", [1.5, True, "1", -1])
+def test_invalid_usage_fails_closed(monkeypatch, stream, field, invalid):
+    usage = dict(prompt_tokens=2, completion_tokens=1, prompt_tokens_details={"cached_tokens": 1})
+    target = usage["prompt_tokens_details"] if field == "cached_tokens" else usage
+    target[field] = invalid
+
+    def respond(req, **kwargs):
+        body = json.dumps(dict(usage=usage, choices=[dict(text="ok", finish_reason="length")]))
+        if stream:
+            body = f"data: {body}\n\ndata: [DONE]\n\n"
+        response = io.BytesIO(body.encode())
+        response.status = 200
+        return response
+
+    monkeypatch.setattr("urllib.request.urlopen", respond)
+    client = OpenAIEndpointClient("http://localhost", "demo")
+    result = (
+        client.token_completion([1, 2], 1)
+        if stream
+        else client.chat_completion_messages([], max_tokens=1, stream=False)
+    )
+    assert not result.ok and not result.reported_usage
+    assert "non-negative integer" in result.error

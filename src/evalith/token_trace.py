@@ -10,7 +10,7 @@ from typing import Self
 
 from pydantic import Field, NonNegativeInt, PositiveInt, model_validator
 
-from evalith.client import OpenAIEndpointClient
+from evalith.client import OpenAIEndpointClient, validate_token_count
 from evalith.infra import Frozen, InfraContract, Label, Sha
 
 
@@ -185,12 +185,12 @@ def repeatability(plan: InfraContract, trace: TokenTrace, reports: list[dict]) -
         for row in rows:
             name = row["request"]
             turn = expected[name]
+            cached = 0 if row["cached"] is None else validate_token_count(row["cached"])
             if (
                 row["failure"] is not None
-                or row["prompt"] != turn.input_tokens
-                or row["output"] != turn.output_tokens
-                or not 0 <= (row["cached"] or 0) <= turn.input_tokens
-                or (row["cached"] or 0) < turn.min_cached
+                or validate_token_count(row["prompt"]) != turn.input_tokens
+                or validate_token_count(row["output"]) != turn.output_tokens
+                or not turn.min_cached <= cached <= turn.input_tokens
             ):
                 raise ValueError("Failed request or inconsistent usage")
             value = row["content_sha256"]
