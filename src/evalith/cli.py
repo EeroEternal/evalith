@@ -44,6 +44,7 @@ from evalith.endurance_compare import (
 from evalith.funnel import run_multi_fidelity_funnel
 from evalith.gates import run_gate_suite
 from evalith.gdrive_sync import GDriveArchiveSync
+from evalith.infra_cli import app as infra_app
 from evalith.logprob_probe import (
     calibrate_incumbent_noise_floor,
     capture_logprob_fingerprint,
@@ -77,6 +78,7 @@ app = typer.Typer(
     help="Engine-agnostic LLM inference gain evaluator and fail-stop correctness judge.",
     no_args_is_help=True,
 )
+app.add_typer(infra_app, name="infra")
 console = Console()
 
 

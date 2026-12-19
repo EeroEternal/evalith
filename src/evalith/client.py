@@ -107,6 +107,7 @@ class OpenAIEndpointClient:
         logprobs: bool = False,
         top_logprobs: int = 5,
         tools: list[dict] | None = None,
+        require_tool: bool = False,
         enable_thinking: bool | None = None,
         continue_final_message: bool = False,
         add_generation_prompt: bool | None = None,
@@ -119,11 +120,15 @@ class OpenAIEndpointClient:
             "temperature": temperature,
             "stream": stream,
         }
+        if require_tool and not tools:
+            raise ValueError("a required tool needs a declaration")
         if tools is not None:
             if not stream:
                 raise ValueError("Tool probes require streaming")
             payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+            payload["tool_choice"] = "required" if require_tool else "auto"
+            if require_tool:
+                payload["parallel_tool_calls"] = False
         if enable_thinking is not None:
             payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
         if ignore_eos:
@@ -150,11 +155,33 @@ class OpenAIEndpointClient:
             data=body,
             headers=headers,
         )
+        return self._execute(req, stream)
+
+    def token_completion(self, ids: list[int], max_tokens: int) -> ChatCompletionResult:
+        payload = {
+            "model": self.model,
+            "prompt": ids,
+            "ignore_eos": True,
+            "max_tokens": max_tokens,
+            "temperature": 0,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        req = urllib.request.Request(
+            f"{self.base_url}/v1/completions",
+            data=json.dumps(payload).encode(),
+            headers=self._headers(),
+        )
+        return self._execute(req, True, completion=True)
+
+    def _execute(
+        self, req: urllib.request.Request, stream: bool, *, completion: bool = False
+    ) -> ChatCompletionResult:
         t0 = time.perf_counter()
         try:
             if not stream:
                 return self._execute_non_streaming(req, t0)
-            return self._execute_streaming(req, t0)
+            return self._execute_streaming(req, t0, completion=completion)
         except urllib.error.HTTPError as exc:
             wall_s = time.perf_counter() - t0
             detail = exc.read().decode("utf-8", errors="ignore")[:300]
@@ -249,7 +276,7 @@ class OpenAIEndpointClient:
         )
 
     def _execute_streaming(
-        self, req: urllib.request.Request, t0: float
+        self, req: urllib.request.Request, t0: float, *, completion: bool = False
     ) -> ChatCompletionResult:
         t_first: float | None = None
         t_prev: float | None = None
@@ -278,7 +305,9 @@ class OpenAIEndpointClient:
                 choices = data.get("choices") or []
                 if choices:
                     delta = choices[0].get("delta") or {}
-                    c_piece = delta.get("content") or ""
+                    if completion and (len(choices) != 1 or choices[0].get("index", 0) != 0):
+                        raise ValueError("unexpected completion choices")
+                    c_piece = (choices[0].get("text") if completion else delta.get("content")) or ""
                     r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
                     finish_reason = choices[0].get("finish_reason") or finish_reason
                     fragments = delta.get("tool_calls") or []
@@ -292,7 +321,7 @@ class OpenAIEndpointClient:
                                 call[key] = part[key]
                         for key in ("name", "arguments"):
                             call["function"][key] += (part.get("function") or {}).get(key) or ""
-                    if c_piece or r_piece or fragments:
+                    if c_piece or (not completion and (r_piece or fragments)):
                         now = time.perf_counter()
                         if t_first is None:
                             t_first = now
