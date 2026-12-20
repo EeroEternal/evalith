@@ -1,0 +1,61 @@
+{
+  "origin": "synthetic",
+  "split": "development",
+  "model": "DeepSeek V4.1 Flash 1214",
+  "hardware": "8x RTX 6000D",
+  "track": "source_agent",
+  "promotion": false,
+  "runs": [
+    {
+      "run": "wave11/default",
+      "source_sha256": "e9119683896e4c5c9a56aef749ff787110638391c6997b434c938cc3d94838d8",
+      "contract_set_sha256": "56b8cce9857cbe669c9ad0b55ea66a93ed6f7a8a098c83791ed76db0283190e8",
+      "judge_sha256": "8e6c4b6add372e1313f6f2cada2733b77175eb88eb719c2eac5ba9eec376e7bc",
+      "tasks": 350,
+      "passed": 348,
+      "failed_task_ids": [
+        110,
+        198
+      ],
+      "http_ok": 1400,
+      "input_tokens": 9221262,
+      "output_tokens": 16538,
+      "active_s": 409.429114,
+      "output_tps": 40.3928,
+      "task_p95_ms": 1851.26,
+      "first_event_ms": {
+        "tool": 133.91,
+        "source": 749.16,
+        "followup": 65.02
+      }
+    },
+    {
+      "run": "v035",
+      "source_sha256": "ada3784592a243eb21e1802f3cf0ae33814e7b9be9da12033a4b292d87835181",
+      "contract_set_sha256": "2602fb12b688149aecb7e15dfdd9dad44b4cc7c8a6f44813988649449f1e5b09",
+      "judge_sha256": "8e6c4b6add372e1313f6f2cada2733b77175eb88eb719c2eac5ba9eec376e7bc",
+      "tasks": 350,
+      "passed": 343,
+      "failed_task_ids": [
+        22,
+        126,
+        178,
+        206,
+        210,
+        218,
+        302
+      ],
+      "http_ok": 1400,
+      "input_tokens": 9223012,
+      "output_tokens": 16538,
+      "active_s": 432.083356,
+      "output_tps": 38.275,
+      "task_p95_ms": 1717.84,
+      "first_event_ms": {
+        "tool": 174.12,
+        "source": 591.23,
+        "followup": 156.68
+      }
+    }
+  ]
+}

@@ -336,3 +336,35 @@ def test_invalid_usage_fails_closed(monkeypatch, stream, field, invalid):
     )
     assert not result.ok and not result.reported_usage
     assert "non-negative integer" in result.error
+
+
+@pytest.mark.parametrize("first", ["85", "86"])
+def test_source_agent_preserves_first_error_across_followups(first):
+    lines = [""] * 126
+    functions = ["env_int", "env_float", "parse_pxb_bfp_mode"]
+    for number, name in zip((85, 112, 126), functions, strict=True):
+        lines[number - 1] = f"def {name}(): pass"
+    case = dict(task=110, file="env.py", source="\n".join(lines), functions=functions)
+    suite = SourceSuite.model_validate_json(json.dumps(dict(cases=[case])))
+    replies = iter([first, "112", "126"])
+
+    def send(messages, **kwargs):
+        if kwargs["require_tool"]:
+            call = dict(
+                type="function",
+                id="read",
+                function=dict(name="read_source", arguments='{"file":"env.py"}'),
+            )
+            return result(tool_calls=[call], finish_reason="tool_calls", content="")
+        assert sum(m["role"] == "tool" for m in messages) == 1
+        return result(content=next(replies))
+
+    report = run_source(
+        SimpleNamespace(chat_completion_messages=send), plan(track="source_agent"), suite
+    )
+    sample, = report["samples"]
+    assert len(sample["timings"]) == 4
+    assert [a["correct"] for a in sample["answers"]] == [first == "85", True, True]
+    assert sample["failure"] == (None if first == "85" else "wrong_answer")
+    assert sample["first_divergence"] == (None if first == "85" else "env_int")
+    assert report["complete"] is (first == "85")
