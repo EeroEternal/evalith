@@ -11,16 +11,20 @@ from evalith.schema import (
     DeployProfileSpec,
     EngineFingerprint,
     GateCaseResult,
+    GateConfig,
     GateSuiteResult,
+    GoodputSummary,
     LogprobDriftResult,
     NoiseCalibrationV1,
     ReceiptV1,
     RegressionPolicy,
     ScenarioMetrics,
     ScenarioSpec,
+    SloSpec,
     SuiteSpec,
     TelemetryAnomaly,
     VerdictStatus,
+    validate_goodput_summary,
 )
 
 __version__ = EVALITH_VERSION
@@ -39,6 +43,7 @@ from evalith.analyze import (
     render_analysis_markdown,
 )
 from evalith.compare import (
+    check_slo_contract_comparability,
     detect_receipt_baseline_drift,
     detect_systematic_baseline_drift,
     detect_telemetry_anomalies,
@@ -73,6 +78,11 @@ from evalith.endurance_compare import (
     verify_endurance_certification_receipt,
 )
 from evalith.funnel import FunnelResultV1, bootstrap_gain_ci, run_multi_fidelity_funnel
+from evalith.gates import (
+    check_health_generate_probe,
+    check_kv_checksum_parity,
+    check_zero_runtime_recompilations,
+)
 from evalith.gdrive_sync import GDriveArchiveSync, GDriveSyncReport
 from evalith.logprob_probe import (
     LogprobFingerprintV1,
@@ -82,6 +92,14 @@ from evalith.logprob_probe import (
     compare_logprob_fingerprints,
     compute_noise_calibration,
     is_control_plane_only_change,
+)
+from evalith.runner import (
+    EffectiveConcurrencyStats,
+    aggregate_goodput_summaries,
+    compute_effective_concurrency,
+    compute_goodput_summary,
+    probe_render_fingerprint,
+    run_suite_with_gates,
 )
 from evalith.telemetry import (
     CompositeTelemetryAdapter,
@@ -95,6 +113,7 @@ from evalith.telemetry import (
     TelemetrySnapshot,
     compute_counter_delta,
     compute_phase_telemetry_delta,
+    extract_render_fingerprint_from_prometheus,
 )
 
 __all__ = [
@@ -112,6 +131,7 @@ __all__ = [
     "CounterDelta",
     "DecodeStallAlert",
     "DeployProfileSpec",
+    "EffectiveConcurrencyStats",
     "EnduranceBudgets",
     "EnduranceCertificationReceiptV1",
     "EnduranceComparisonPolicy",
@@ -122,7 +142,9 @@ __all__ = [
     "EvictionAttribution",
     "FunnelResultV1",
     "GateCaseResult",
+    "GateConfig",
     "GateSuiteResult",
+    "GoodputSummary",
     "GDriveArchiveSync",
     "GDriveSyncReport",
     "HeadroomCheckResult",
@@ -138,11 +160,13 @@ __all__ = [
     "RegressionPolicy",
     "ScenarioMetrics",
     "ScenarioSpec",
+    "SloSpec",
     "SuiteSpec",
     "TelemetryAdapter",
     "TelemetryAnomaly",
     "TelemetrySnapshot",
     "VerdictStatus",
+    "aggregate_goodput_summaries",
     "analyze_ledger",
     "bootstrap_gain_ci",
     "builtin_endurance_profile",
@@ -151,12 +175,18 @@ __all__ = [
     "capture_teacher_forced_logprob_fingerprint",
     "certify_endurance_runs",
     "check_endurance_headroom",
+    "check_health_generate_probe",
+    "check_kv_checksum_parity",
+    "check_slo_contract_comparability",
+    "check_zero_runtime_recompilations",
     "compare_clean_start_vs_preloaded",
     "compare_endurance_runs",
     "compare_logprob_fingerprints",
     "compute_agent_trace_goodput",
     "compute_certification_sha256",
     "compute_counter_delta",
+    "compute_effective_concurrency",
+    "compute_goodput_summary",
     "compute_noise_calibration",
     "compute_phase_telemetry_delta",
     "compute_policy_sha256",
@@ -166,16 +196,20 @@ __all__ = [
     "detect_systematic_baseline_drift",
     "detect_telemetry_anomalies",
     "endurance_report_to_receipt",
+    "extract_render_fingerprint_from_prometheus",
     "is_control_plane_only_change",
     "list_builtin_endurance_profiles",
     "load_endurance_report",
     "load_ledger",
+    "probe_render_fingerprint",
     "render_analysis_markdown",
     "render_endurance_comparison_markdown",
     "run_agent_trace_suite",
     "run_endurance_benchmark",
     "run_multi_fidelity_funnel",
+    "run_suite_with_gates",
     "save_endurance_report",
     "synthesize_agent_trace",
+    "validate_goodput_summary",
     "verify_endurance_certification_receipt",
 ]

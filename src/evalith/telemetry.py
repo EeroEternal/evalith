@@ -23,6 +23,38 @@ from pydantic import BaseModel, Field
 _PROM_LINE_RE = re.compile(
     r"^\s*([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|NaN|[+-]?Inf)(?:\s+\d+)?\s*$"
 )
+_PROM_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:\\.|[^"\\])*)"')
+
+_RENDER_FINGERPRINT_INFO_METRICS: tuple[str, ...] = (
+    "xengine:render_fingerprint_info",
+    "vllm:render_fingerprint_info",
+    "zstep:render_fingerprint_info",
+    "render_fingerprint_info",
+)
+_RENDER_FINGERPRINT_LABEL_KEYS: tuple[str, ...] = (
+    "render_fingerprint",
+    "fingerprint",
+    "rf1",
+    "rf",
+    "hash",
+    "value",
+)
+_SPEC_PROPOSED_BY_POS_CANDIDATES: tuple[str, ...] = (
+    "xengine:spec_proposed_by_position_total",
+    "vllm:spec_proposed_by_position_total",
+    "zstep:spec_proposed_by_position_total",
+    "vllm:spec_decode_num_draft_tokens_by_position_total",
+    "spec_proposed_by_position_total",
+)
+_SPEC_ACCEPTED_BY_POS_CANDIDATES: tuple[str, ...] = (
+    "xengine:spec_accepted_by_position_total",
+    "vllm:spec_accepted_by_position_total",
+    "zstep:spec_accepted_by_position_total",
+    "vllm:spec_decode_num_accepted_tokens_per_pos",
+    "vllm:spec_decode_num_accepted_tokens_by_position_total",
+    "spec_accepted_by_position_total",
+)
+_POS_LABEL_KEYS: tuple[str, ...] = ("position", "pos", "draft_position", "step", "index")
 
 _DEFAULT_PROM_CANDIDATES: dict[str, tuple[str, ...]] = {
     "kv_evictions_total": (
@@ -104,6 +136,49 @@ _DEFAULT_PROM_CANDIDATES: dict[str, tuple[str, ...]] = {
         "evalith:gpu_memory_total_mb",
         "DCGM_FI_DEV_FB_TOTAL",
     ),
+    "triton_recompilations": (
+        "xengine:triton_recompilations_total",
+        "xengine:triton_recompilations",
+        "vllm:triton_recompilations_total",
+        "vllm:triton_recompilations",
+        "zstep:triton_recompilations_total",
+        "zstep:triton_recompilations",
+        "triton_recompilations_total",
+        "triton_recompilations",
+    ),
+    "engine_idle": (
+        "xengine:engine_idle",
+        "vllm:engine_idle",
+        "zstep:engine_idle",
+        "engine_idle",
+    ),
+    "engine_busy_seconds_total": (
+        "xengine:engine_busy_seconds_total",
+        "vllm:engine_busy_seconds_total",
+        "zstep:engine_busy_seconds_total",
+        "engine_busy_seconds_total",
+    ),
+    "engine_idle_seconds_total": (
+        "xengine:engine_idle_seconds_total",
+        "vllm:engine_idle_seconds_total",
+        "zstep:engine_idle_seconds_total",
+        "engine_idle_seconds_total",
+    ),
+    "queued_prefill_tokens": (
+        "xengine:queued_prefill_tokens",
+        "vllm:queued_prefill_tokens",
+        "vllm:num_tokens_waiting",
+        "zstep:queued_prefill_tokens",
+        "queued_prefill_tokens",
+    ),
+    "decode_kv_tokens": (
+        "xengine:scheduled_decode_kv_tokens",
+        "xengine:decode_kv_tokens",
+        "vllm:decode_kv_tokens",
+        "zstep:decode_kv_tokens",
+        "scheduled_decode_kv_tokens",
+        "decode_kv_tokens",
+    ),
 }
 
 _INT_COUNTER_FIELDS: tuple[str, ...] = (
@@ -116,6 +191,21 @@ _INT_COUNTER_FIELDS: tuple[str, ...] = (
     "prefix_cache_queries_total",
     "prefix_cache_hits_total",
     "preemptions_total",
+    "triton_recompilations",
+)
+_INT_GAUGE_FIELDS: tuple[str, ...] = (
+    "checkpoints_used",
+    "checkpoints_capacity",
+    "queued_prefill_tokens",
+    "decode_kv_tokens",
+)
+_FLOAT_FIELDS: tuple[str, ...] = (
+    "kv_cache_usage_perc",
+    "gpu_memory_used_mb",
+    "gpu_memory_total_mb",
+    "engine_idle",
+    "engine_busy_seconds_total",
+    "engine_idle_seconds_total",
 )
 
 
@@ -130,6 +220,7 @@ class TelemetrySnapshot(BaseModel):
     window_index: int | None = None
     available: bool = False
     source: str = "none"
+    render_fingerprint: str | None = None
     kv_evictions_total: int | None = None
     checkpoint_reclaims_total: int | None = None
     active_tail_evictions_total: int | None = None
@@ -139,11 +230,19 @@ class TelemetrySnapshot(BaseModel):
     prefix_cache_queries_total: int | None = None
     prefix_cache_hits_total: int | None = None
     preemptions_total: int | None = None
+    triton_recompilations: int | None = None
     checkpoints_used: int | None = None
     checkpoints_capacity: int | None = None
+    queued_prefill_tokens: int | None = None
+    decode_kv_tokens: int | None = None
     kv_cache_usage_perc: float | None = None
     gpu_memory_used_mb: float | None = None
     gpu_memory_total_mb: float | None = None
+    engine_idle: float | None = None
+    engine_busy_seconds_total: float | None = None
+    engine_idle_seconds_total: float | None = None
+    spec_proposed_by_position_total: dict[int, int] | None = None
+    spec_accepted_by_position_total: dict[int, int] | None = None
     error: str | None = None
 
 
@@ -183,11 +282,16 @@ class PhaseTelemetryDelta(BaseModel):
     prefix_cache_queries: CounterDelta
     prefix_cache_hits: CounterDelta
     preemptions: CounterDelta
+    triton_recompilations: CounterDelta | None = None
     peak_checkpoints_used: int | None = None
     checkpoints_capacity: int | None = None
+    peak_queued_prefill_tokens: int | None = None
+    peak_decode_kv_tokens: int | None = None
     peak_kv_cache_usage_perc: float | None = None
     peak_gpu_memory_used_mb: float | None = None
     gpu_memory_total_mb: float | None = None
+    engine_busy_seconds_delta: float | None = None
+    engine_idle_seconds_delta: float | None = None
     eviction_attribution: EvictionAttribution
     counter_resets: list[str] = Field(default_factory=list)
 
@@ -205,11 +309,112 @@ class TelemetryAdapter(Protocol):
     ) -> TelemetrySnapshot: ...
 
 
+def _parse_prom_labels(label_str: str | None) -> dict[str, str]:
+    if not label_str:
+        return {}
+    labels: dict[str, str] = {}
+    for key, raw_val in _PROM_LABEL_RE.findall(label_str):
+        labels[key] = raw_val.replace('\\"', '"').replace("\\\\", "\\")
+    return labels
+
+
+def parse_prometheus_labeled_series(
+    text: str,
+) -> dict[str, list[tuple[dict[str, str], float]]]:
+    """Parse Prometheus exposition text preserving per-series labels and numeric values."""
+    series: dict[str, list[tuple[dict[str, str], float]]] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _PROM_LINE_RE.match(line)
+        if not match:
+            continue
+        name, label_str, val_str = match.groups()
+        try:
+            value = float(val_str)
+        except ValueError:
+            continue
+        if not math.isfinite(value):
+            continue
+        series.setdefault(name, []).append((_parse_prom_labels(label_str), value))
+    return series
+
+
+def extract_render_fingerprint_from_prometheus(text: str) -> str | None:
+    """Extract render_fingerprint (rf1) from Prometheus *_render_fingerprint_info labels."""
+    return _extract_render_fingerprint_from_series(parse_prometheus_labeled_series(text))
+
+
+def _extract_render_fingerprint_from_series(
+    series_map: dict[str, list[tuple[dict[str, str], float]]],
+) -> str | None:
+    for metric_name in _RENDER_FINGERPRINT_INFO_METRICS:
+        entries = series_map.get(metric_name)
+        if not entries:
+            continue
+        for labels, val in entries:
+            if val <= 0.0:
+                continue
+            for key in _RENDER_FINGERPRINT_LABEL_KEYS:
+                cand = (labels.get(key) or "").strip()
+                if cand:
+                    return cand
+    return None
+
+
+def _extract_by_position_counter(
+    series_map: dict[str, list[tuple[dict[str, str], float]]],
+    candidates: tuple[str, ...],
+) -> dict[int, int] | None:
+    for metric_name in candidates:
+        entries = series_map.get(metric_name)
+        if not entries:
+            continue
+        by_pos: dict[int, int] = {}
+        for labels, val in entries:
+            ival = _to_nonneg_int(val)
+            if ival is None:
+                continue
+            pos_str = None
+            for key in _POS_LABEL_KEYS:
+                if key in labels:
+                    pos_str = labels[key]
+                    break
+            if pos_str is None:
+                continue
+            try:
+                pos = int(pos_str.strip())
+            except ValueError:
+                continue
+            if pos < 0:
+                continue
+            by_pos[pos] = by_pos.get(pos, 0) + ival
+        if by_pos:
+            return dict(sorted(by_pos.items()))
+    return None
+
+
+def _parse_json_position_map(raw: object) -> dict[int, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    parsed: dict[int, int] = {}
+    for k, v in raw.items():
+        try:
+            pos = int(str(k).strip())
+        except ValueError:
+            continue
+        ival = _to_nonneg_int(v)
+        if pos >= 0 and ival is not None:
+            parsed[pos] = ival
+    return dict(sorted(parsed.items())) if parsed else None
+
+
 def parse_prometheus_text(text: str) -> dict[str, float]:
     """Parse Prometheus exposition text into aggregated metric totals/maxes.
 
     For multi-label series (for example per-GPU DCGM metrics), sums series values
-    for counters/memory metrics and keeps max for utilization/ratio gauges.
+    for counters/memory metrics and keeps max for utilization/ratio/idle gauges.
     """
     agg: dict[str, list[float]] = {}
     for raw_line in text.splitlines():
@@ -230,7 +435,12 @@ def parse_prometheus_text(text: str) -> dict[str, float]:
 
     parsed: dict[str, float] = {}
     for name, vals in agg.items():
-        if name.endswith("_perc") or name.endswith("_ratio") or name.endswith("_usage"):
+        if (
+            name.endswith("_perc")
+            or name.endswith("_ratio")
+            or name.endswith("_usage")
+            or name.endswith("_idle")
+        ):
             parsed[name] = max(vals)
         else:
             parsed[name] = sum(vals)
@@ -338,15 +548,14 @@ class PrometheusMetricsAdapter:
             )
 
         parsed = parse_prometheus_text(text)
+        series_map = parse_prometheus_labeled_series(text)
         int_vals: dict[str, int | None] = {}
         float_vals: dict[str, float | None] = {}
         any_found = False
+        int_field_set = set(_INT_COUNTER_FIELDS) | set(_INT_GAUGE_FIELDS)
         for field_name, cand_names in self.candidates.items():
             raw = _pick_metric(parsed, cand_names)
-            is_int = field_name in _INT_COUNTER_FIELDS or field_name in (
-                "checkpoints_used",
-                "checkpoints_capacity",
-            )
+            is_int = field_name in int_field_set
             if raw is None:
                 if is_int:
                     int_vals[field_name] = None
@@ -359,12 +568,23 @@ class PrometheusMetricsAdapter:
             else:
                 float_vals[field_name] = _to_nonneg_float(raw)
 
+        render_fp = _extract_render_fingerprint_from_series(series_map)
+        spec_proposed = _extract_by_position_counter(
+            series_map, _SPEC_PROPOSED_BY_POS_CANDIDATES
+        )
+        spec_accepted = _extract_by_position_counter(
+            series_map, _SPEC_ACCEPTED_BY_POS_CANDIDATES
+        )
+        if render_fp is not None or spec_proposed is not None or spec_accepted is not None:
+            any_found = True
+
         return TelemetrySnapshot(
             elapsed_s=round(elapsed_s, 3),
             phase=phase,
             window_index=window_index,
             available=any_found,
             source="prometheus",
+            render_fingerprint=render_fp,
             kv_evictions_total=int_vals.get("kv_evictions_total"),
             checkpoint_reclaims_total=int_vals.get("checkpoint_reclaims_total"),
             active_tail_evictions_total=int_vals.get("active_tail_evictions_total"),
@@ -374,11 +594,19 @@ class PrometheusMetricsAdapter:
             prefix_cache_queries_total=int_vals.get("prefix_cache_queries_total"),
             prefix_cache_hits_total=int_vals.get("prefix_cache_hits_total"),
             preemptions_total=int_vals.get("preemptions_total"),
+            triton_recompilations=int_vals.get("triton_recompilations"),
             checkpoints_used=int_vals.get("checkpoints_used"),
             checkpoints_capacity=int_vals.get("checkpoints_capacity"),
+            queued_prefill_tokens=int_vals.get("queued_prefill_tokens"),
+            decode_kv_tokens=int_vals.get("decode_kv_tokens"),
             kv_cache_usage_perc=float_vals.get("kv_cache_usage_perc"),
             gpu_memory_used_mb=float_vals.get("gpu_memory_used_mb"),
             gpu_memory_total_mb=float_vals.get("gpu_memory_total_mb"),
+            engine_idle=float_vals.get("engine_idle"),
+            engine_busy_seconds_total=float_vals.get("engine_busy_seconds_total"),
+            engine_idle_seconds_total=float_vals.get("engine_idle_seconds_total"),
+            spec_proposed_by_position_total=spec_proposed,
+            spec_accepted_by_position_total=spec_accepted,
         )
 
 
@@ -440,6 +668,8 @@ class JsonTelemetryAdapter:
                 error="non_object_json",
             )
 
+        raw_rf = data.get("render_fingerprint")
+        render_fp = raw_rf.strip() if isinstance(raw_rf, str) and raw_rf.strip() else None
         kv_ev = _to_nonneg_int(data.get("kv_evictions_total"))
         cp_rec = _to_nonneg_int(data.get("checkpoint_reclaims_total"))
         tail_ev = _to_nonneg_int(data.get("active_tail_evictions_total"))
@@ -449,16 +679,30 @@ class JsonTelemetryAdapter:
         pc_q = _to_nonneg_int(data.get("prefix_cache_queries_total"))
         pc_h = _to_nonneg_int(data.get("prefix_cache_hits_total"))
         preempt = _to_nonneg_int(data.get("preemptions_total"))
+        triton_rec = _to_nonneg_int(
+            data.get("triton_recompilations")
+            if data.get("triton_recompilations") is not None
+            else data.get("triton_recompilations_total")
+        )
         cp_used = _to_nonneg_int(data.get("checkpoints_used"))
         cp_cap = _to_nonneg_int(data.get("checkpoints_capacity"))
+        queued_prefill = _to_nonneg_int(data.get("queued_prefill_tokens"))
+        decode_kv = _to_nonneg_int(data.get("decode_kv_tokens"))
         kv_perc = _to_nonneg_float(data.get("kv_cache_usage_perc"))
         gpu_used = _to_nonneg_float(data.get("gpu_memory_used_mb"))
         gpu_tot = _to_nonneg_float(data.get("gpu_memory_total_mb"))
+        eng_idle = _to_nonneg_float(data.get("engine_idle"))
+        eng_busy_s = _to_nonneg_float(data.get("engine_busy_seconds_total"))
+        eng_idle_s = _to_nonneg_float(data.get("engine_idle_seconds_total"))
+        spec_prop = _parse_json_position_map(data.get("spec_proposed_by_position_total"))
+        spec_acc = _parse_json_position_map(data.get("spec_accepted_by_position_total"))
         any_found = any(
             v is not None
             for v in (
-                kv_ev, cp_rec, tail_ev, unhit_ev, reused_ev, soft_ev,
-                pc_q, pc_h, preempt, cp_used, cp_cap, kv_perc, gpu_used, gpu_tot,
+                render_fp, kv_ev, cp_rec, tail_ev, unhit_ev, reused_ev, soft_ev,
+                pc_q, pc_h, preempt, triton_rec, cp_used, cp_cap, queued_prefill,
+                decode_kv, kv_perc, gpu_used, gpu_tot, eng_idle, eng_busy_s,
+                eng_idle_s, spec_prop, spec_acc,
             )
         )
         return TelemetrySnapshot(
@@ -467,6 +711,7 @@ class JsonTelemetryAdapter:
             window_index=window_index,
             available=any_found,
             source="json",
+            render_fingerprint=render_fp,
             kv_evictions_total=kv_ev,
             checkpoint_reclaims_total=cp_rec,
             active_tail_evictions_total=tail_ev,
@@ -476,11 +721,19 @@ class JsonTelemetryAdapter:
             prefix_cache_queries_total=pc_q,
             prefix_cache_hits_total=pc_h,
             preemptions_total=preempt,
+            triton_recompilations=triton_rec,
             checkpoints_used=cp_used,
             checkpoints_capacity=cp_cap,
+            queued_prefill_tokens=queued_prefill,
+            decode_kv_tokens=decode_kv,
             kv_cache_usage_perc=kv_perc,
             gpu_memory_used_mb=gpu_used,
             gpu_memory_total_mb=gpu_tot,
+            engine_idle=eng_idle,
+            engine_busy_seconds_total=eng_busy_s,
+            engine_idle_seconds_total=eng_idle_s,
+            spec_proposed_by_position_total=spec_prop,
+            spec_accepted_by_position_total=spec_acc,
         )
 
 
@@ -503,16 +756,25 @@ class CompositeTelemetryAdapter:
             )
         available = False
         errors: list[str] = []
+        render_fp: str | None = None
+        spec_prop: dict[int, int] | None = None
+        spec_acc: dict[int, int] | None = None
         int_merged: dict[str, int | None] = {}
         float_merged: dict[str, float | None] = {}
-        int_keys = (*_INT_COUNTER_FIELDS, "checkpoints_used", "checkpoints_capacity")
-        float_keys = ("kv_cache_usage_perc", "gpu_memory_used_mb", "gpu_memory_total_mb")
+        int_keys = (*_INT_COUNTER_FIELDS, *_INT_GAUGE_FIELDS)
+        float_keys = _FLOAT_FIELDS
         for adapter in self.adapters:
             snap = adapter.collect(phase=phase, elapsed_s=elapsed_s, window_index=window_index)
             if snap.available:
                 available = True
             if snap.error:
                 errors.append(f"{snap.source}:{snap.error}")
+            if render_fp is None and snap.render_fingerprint is not None:
+                render_fp = snap.render_fingerprint
+            if spec_prop is None and snap.spec_proposed_by_position_total is not None:
+                spec_prop = dict(snap.spec_proposed_by_position_total)
+            if spec_acc is None and snap.spec_accepted_by_position_total is not None:
+                spec_acc = dict(snap.spec_accepted_by_position_total)
             for key in int_keys:
                 if int_merged.get(key) is None:
                     val = getattr(snap, key)
@@ -529,6 +791,7 @@ class CompositeTelemetryAdapter:
             window_index=window_index,
             available=available,
             source="composite",
+            render_fingerprint=render_fp,
             kv_evictions_total=int_merged.get("kv_evictions_total"),
             checkpoint_reclaims_total=int_merged.get("checkpoint_reclaims_total"),
             active_tail_evictions_total=int_merged.get("active_tail_evictions_total"),
@@ -538,11 +801,19 @@ class CompositeTelemetryAdapter:
             prefix_cache_queries_total=int_merged.get("prefix_cache_queries_total"),
             prefix_cache_hits_total=int_merged.get("prefix_cache_hits_total"),
             preemptions_total=int_merged.get("preemptions_total"),
+            triton_recompilations=int_merged.get("triton_recompilations"),
             checkpoints_used=int_merged.get("checkpoints_used"),
             checkpoints_capacity=int_merged.get("checkpoints_capacity"),
+            queued_prefill_tokens=int_merged.get("queued_prefill_tokens"),
+            decode_kv_tokens=int_merged.get("decode_kv_tokens"),
             kv_cache_usage_perc=float_merged.get("kv_cache_usage_perc"),
             gpu_memory_used_mb=float_merged.get("gpu_memory_used_mb"),
             gpu_memory_total_mb=float_merged.get("gpu_memory_total_mb"),
+            engine_idle=float_merged.get("engine_idle"),
+            engine_busy_seconds_total=float_merged.get("engine_busy_seconds_total"),
+            engine_idle_seconds_total=float_merged.get("engine_idle_seconds_total"),
+            spec_proposed_by_position_total=spec_prop,
+            spec_accepted_by_position_total=spec_acc,
             error="; ".join(errors) if (errors and not available) else None,
         )
 
@@ -594,6 +865,23 @@ def compute_counter_delta(
     )
 
 
+def _compute_float_counter_delta(
+    samples: list[TelemetrySnapshot],
+    field_name: str,
+) -> float | None:
+    present = [
+        float(getattr(snap, field_name))
+        for snap in samples
+        if getattr(snap, field_name) is not None
+    ]
+    if len(present) < 2:
+        return None
+    for prev, curr in zip(present, present[1:], strict=False):
+        if curr < prev:
+            return None
+    return round(present[-1] - present[0], 4)
+
+
 def compute_phase_telemetry_delta(
     phase: str,
     samples: list[TelemetrySnapshot],
@@ -608,6 +896,7 @@ def compute_phase_telemetry_delta(
     queries = compute_counter_delta(samples, "prefix_cache_queries_total")
     hits = compute_counter_delta(samples, "prefix_cache_hits_total")
     preemptions = compute_counter_delta(samples, "preemptions_total")
+    triton_recomp = compute_counter_delta(samples, "triton_recompilations")
 
     core_deltas = {
         "kv_evictions_total": kv_ev,
@@ -622,6 +911,7 @@ def compute_phase_telemetry_delta(
         "unhit_leaf_evictions_total": unhit_leaf,
         "reused_leaf_evictions_total": reused_leaf,
         "soft_pinned_evictions_total": soft_pinned,
+        "triton_recompilations": triton_recomp,
     }
     counter_resets = [name for name, d in all_deltas.items() if d.reset_detected]
 
@@ -676,12 +966,24 @@ def compute_phase_telemetry_delta(
 
     cp_used_vals = [s.checkpoints_used for s in samples if s.checkpoints_used is not None]
     cp_cap_vals = [s.checkpoints_capacity for s in samples if s.checkpoints_capacity is not None]
+    queued_prefill_vals = [
+        s.queued_prefill_tokens for s in samples if s.queued_prefill_tokens is not None
+    ]
+    decode_kv_vals = [s.decode_kv_tokens for s in samples if s.decode_kv_tokens is not None]
     kv_perc_vals = [s.kv_cache_usage_perc for s in samples if s.kv_cache_usage_perc is not None]
     gpu_used_vals = [s.gpu_memory_used_mb for s in samples if s.gpu_memory_used_mb is not None]
     gpu_tot_vals = [s.gpu_memory_total_mb for s in samples if s.gpu_memory_total_mb is not None]
+    busy_delta = _compute_float_counter_delta(samples, "engine_busy_seconds_total")
+    idle_delta = _compute_float_counter_delta(samples, "engine_idle_seconds_total")
 
     any_avail = any(d.status == "available" for d in all_deltas.values()) or bool(
-        cp_used_vals or kv_perc_vals or gpu_used_vals
+        cp_used_vals
+        or kv_perc_vals
+        or gpu_used_vals
+        or queued_prefill_vals
+        or decode_kv_vals
+        or busy_delta is not None
+        or idle_delta is not None
     )
     all_avail = all(d.status == "available" for d in core_deltas.values())
     if counter_resets:
@@ -707,11 +1009,16 @@ def compute_phase_telemetry_delta(
         prefix_cache_queries=queries,
         prefix_cache_hits=hits,
         preemptions=preemptions,
+        triton_recompilations=triton_recomp if triton_recomp.status != "unavailable" else None,
         peak_checkpoints_used=max(cp_used_vals) if cp_used_vals else None,
         checkpoints_capacity=max(cp_cap_vals) if cp_cap_vals else None,
+        peak_queued_prefill_tokens=max(queued_prefill_vals) if queued_prefill_vals else None,
+        peak_decode_kv_tokens=max(decode_kv_vals) if decode_kv_vals else None,
         peak_kv_cache_usage_perc=round(max(kv_perc_vals), 4) if kv_perc_vals else None,
         peak_gpu_memory_used_mb=round(max(gpu_used_vals), 2) if gpu_used_vals else None,
         gpu_memory_total_mb=round(max(gpu_tot_vals), 2) if gpu_tot_vals else None,
+        engine_busy_seconds_delta=busy_delta,
+        engine_idle_seconds_delta=idle_delta,
         eviction_attribution=attribution,
         counter_resets=counter_resets,
     )

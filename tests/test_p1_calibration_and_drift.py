@@ -76,7 +76,7 @@ def _receipt(run_id: str, tps_short: float, tps_long: float) -> ReceiptV1:
                 tpot_p99_ms=7.0,
                 itl_p99_ms=12.0,
                 output_tps=tps_short,
-                wall_s=4.0,
+                wall_s=1024 / tps_short,
                 completion_rate=1.0,
             ),
             ScenarioMetrics(
@@ -96,7 +96,7 @@ def _receipt(run_id: str, tps_short: float, tps_long: float) -> ReceiptV1:
                 tpot_p99_ms=10.0,
                 itl_p99_ms=18.0,
                 output_tps=tps_long,
-                wall_s=6.0,
+                wall_s=512 / tps_long,
                 completion_rate=1.0,
             ),
         ],
@@ -252,6 +252,10 @@ def test_detect_systematic_baseline_drift_and_receipt_wrapper() -> None:
         _receipt("r3", 968.0, 484.0),
         _receipt("r4", 971.0, 485.5),
     ]
+    # A stale summary must not hide a drift in measured throughput.
+    for receipt in rejs:
+        for scenario in receipt.scenarios:
+            scenario.output_tps = 1000.0
     rec_res = detect_receipt_baseline_drift(inc, rejs)
     assert rec_res.drift_suspected
     assert rec_res.recommended_action == "recalibrate_incumbent"

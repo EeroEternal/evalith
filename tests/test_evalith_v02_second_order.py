@@ -214,7 +214,7 @@ def test_multi_fidelity_funnel_early_stops_and_computes_bootstrap_ci() -> None:
                     tpot_p99_ms=0.01,
                     itl_p99_ms=0.01,
                     output_tps=999999.0,
-                    wall_s=0.001,
+                    wall_s=round(16 / 999999.0, 6),
                     completion_rate=1.0,
                 )
             ],
@@ -233,15 +233,26 @@ def test_multi_fidelity_funnel_early_stops_and_computes_bootstrap_ci() -> None:
         assert r_l1.status == VerdictStatus.REJECTED
 
         # Full L2 pass with 2 repeats + Bootstrap CI
-        slow_inc = fast_inc.model_copy(
+        slow_s1 = fast_inc.scenarios[0].model_copy(
             update={
-                "scenarios": [
-                    fast_inc.scenarios[0].model_copy(
-                        update={"output_tps": 10.0, "ttft_mean_ms": 5000.0, "tpot_mean_ms": 500.0}
-                    )
-                ]
+                "output_tps": 10.0,
+                "wall_s": 1.6,
+                "ttft_mean_ms": 100.0,
+                "tpot_mean_ms": 100.0,
             }
         )
+        slow_s2 = slow_s1.model_copy(
+            update={
+                "scenario_id": "s2",
+                "title": "S2",
+                "num_requests": 2,
+                "completed_requests": 2,
+                "total_output_tokens": 32,
+                "output_tps": 10.0,
+                "wall_s": 3.2,
+            }
+        )
+        slow_inc = fast_inc.model_copy(update={"scenarios": [slow_s1, slow_s2]})
         r_l2 = run_multi_fidelity_funnel(
             client,
             suite,

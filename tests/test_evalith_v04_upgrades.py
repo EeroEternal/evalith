@@ -40,10 +40,11 @@ def _mk_scenario(
     ttft: float = 1000.0,
     tpot: float = 10.0,
     itl_p99: float = 30.0,
-    wall_s: float = 10.0,
+    wall_s: float | None = None,
     num_req: int = 8,
     total_out: int = 4096,
 ) -> ScenarioMetrics:
+    resolved_wall_s = wall_s if wall_s is not None else round(total_out / tps, 4)
     return ScenarioMetrics(
         scenario_id=sid,
         title=sid,
@@ -61,7 +62,7 @@ def _mk_scenario(
         tpot_p99_ms=tpot,
         itl_p99_ms=itl_p99,
         output_tps=tps,
-        wall_s=wall_s,
+        wall_s=resolved_wall_s,
         completion_rate=1.0,
     )
 
