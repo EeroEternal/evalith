@@ -272,7 +272,7 @@ def _make_receipt(version: str, tps: float, ttft: float, tpot: float, *, gate_ok
                 tpot_p99_ms=tpot,
                 itl_p99_ms=tpot,
                 output_tps=tps,
-                wall_s=40.0,
+                wall_s=round(16384 / tps, 4),
                 completion_rate=1.0,
             )
         ],

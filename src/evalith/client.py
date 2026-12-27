@@ -552,10 +552,21 @@ class OpenAIEndpointClient:
             "error",
             "cancelled",
             "canceled",
+            "failed",
+            "timeout",
         }
         stream_aborted = (not done) or aborted_finish or not (200 <= status < 300)
+        ok = (200 <= status < 300) and not stream_aborted
+        error_msg = ""
+        if not ok:
+            if not (200 <= status < 300):
+                error_msg = f"HTTP {status}"
+            elif aborted_finish:
+                error_msg = f"stream aborted (finish_reason={finish_reason!r})"
+            elif not done:
+                error_msg = "stream ended without [DONE]"
         return ChatCompletionResult(
-            ok=200 <= status < 300,
+            ok=ok,
             status_code=status,
             prompt_tokens=in_toks,
             cached_tokens=cached,
@@ -568,6 +579,7 @@ class OpenAIEndpointClient:
             wall_s=wall_s,
             first_token_ts=t_first,
             last_token_ts=t_last,
+            error=error_msg,
             tool_calls=[calls[i] for i in sorted(calls)],
             finish_reason=finish_reason,
             stream_done=done,

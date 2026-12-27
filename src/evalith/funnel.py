@@ -18,13 +18,19 @@ from evalith.logprob_probe import (
     capture_teacher_forced_logprob_fingerprint,
     compare_logprob_fingerprints,
 )
-from evalith.runner import CalibratedPromptBuilder, percentile, run_suite_scenarios
+from evalith.runner import (
+    CalibratedPromptBuilder,
+    aggregate_goodput_summaries,
+    percentile,
+    run_suite_scenarios,
+)
 from evalith.schema import (
     EVALITH_VERSION,
     BootstrapInterval,
     ComparisonVerdict,
     EngineFingerprint,
     GateSuiteResult,
+    GoodputSummary,
     LogprobDriftResult,
     NoiseCalibrationV1,
     ReceiptV1,
@@ -123,15 +129,67 @@ def _median_metrics_across_passes(passes: list[list[ScenarioMetrics]]) -> list[S
     for sid in order:
         items = by_id[sid]
         base = items[0]
+        comp_req = int(round(percentile([float(x.completed_requests) for x in items], 50.0)))
+        tot_out = int(round(percentile([float(x.total_output_tokens) for x in items], 50.0)))
+        raw_wall = percentile([x.wall_s for x in items], 50.0)
+        wall_s = (
+            round(raw_wall, 4)
+            if raw_wall >= 1e-4
+            else (round(raw_wall, 6) if raw_wall > 0.0 else 0.0)
+        )
+        output_tps = round(tot_out / wall_s, 2) if wall_s > 0.0 else 0.0
+        completion_rate = round(comp_req / base.num_requests, 4) if base.num_requests > 0 else 0.0
+        error_rate = round(1.0 - completion_rate, 4) if base.num_requests > 0 else 0.0
+        gp_items = [x.goodput for x in items if x.goodput is not None]
+        merged_gp: GoodputSummary | None = None
+        if gp_items:
+            gp_total = base.num_requests
+            gp_passing = min(
+                comp_req,
+                int(round(percentile([float(g.slo_passing_requests) for g in gp_items], 50.0))),
+            )
+            gp_insuff = min(
+                max(0, gp_total - gp_passing),
+                int(round(percentile([float(g.insufficient_evidence_requests) for g in gp_items], 50.0))),
+            )
+            max_viol_budget = max(0, gp_total - gp_passing - gp_insuff)
+            merged_gp = GoodputSummary(
+                goodput_qps=round(gp_passing / wall_s, 4) if wall_s > 0.0 else 0.0,
+                slo_pass_rate=round(gp_passing / gp_total, 4) if gp_total > 0 else 0.0,
+                total_requests=gp_total,
+                slo_passing_requests=gp_passing,
+                ttft_violations=min(
+                    max_viol_budget,
+                    int(round(percentile([float(g.ttft_violations) for g in gp_items], 50.0))),
+                ),
+                tpot_violations=min(
+                    max_viol_budget,
+                    int(round(percentile([float(g.tpot_violations) for g in gp_items], 50.0))),
+                ),
+                e2el_violations=min(
+                    max_viol_budget,
+                    int(round(percentile([float(g.e2el_violations) for g in gp_items], 50.0))),
+                ),
+                sse_gap_violations=min(
+                    max_viol_budget,
+                    int(round(percentile([float(g.sse_gap_violations) for g in gp_items], 50.0))),
+                ),
+                insufficient_evidence_requests=gp_insuff,
+                not_applicable_checks=int(
+                    round(percentile([float(g.not_applicable_checks) for g in gp_items], 50.0))
+                ),
+                slo_spec=gp_items[0].slo_spec,
+            )
         merged.append(
             ScenarioMetrics(
                 scenario_id=sid,
                 title=base.title,
                 num_requests=base.num_requests,
-                completed_requests=int(round(percentile([float(x.completed_requests) for x in items], 50.0))),
+                completed_requests=comp_req,
+                failed_requests=max(0, base.num_requests - comp_req),
                 avg_input_tokens=round(percentile([x.avg_input_tokens for x in items], 50.0), 1),
                 avg_cached_tokens=round(percentile([x.avg_cached_tokens for x in items], 50.0), 1),
-                total_output_tokens=int(round(percentile([float(x.total_output_tokens) for x in items], 50.0))),
+                total_output_tokens=tot_out,
                 ttft_mean_ms=round(percentile([x.ttft_mean_ms for x in items], 50.0), 1),
                 ttft_p50_ms=round(percentile([x.ttft_p50_ms for x in items], 50.0), 1),
                 ttft_p90_ms=round(percentile([x.ttft_p90_ms for x in items], 50.0), 1),
@@ -140,14 +198,19 @@ def _median_metrics_across_passes(passes: list[list[ScenarioMetrics]]) -> list[S
                 tpot_p90_ms=round(percentile([x.tpot_p90_ms for x in items], 50.0), 2),
                 tpot_p99_ms=round(percentile([x.tpot_p99_ms for x in items], 50.0), 2),
                 itl_p99_ms=round(percentile([x.itl_p99_ms for x in items], 50.0), 2),
-                output_tps=round(percentile([x.output_tps for x in items], 50.0), 1),
-                wall_s=round(percentile([x.wall_s for x in items], 50.0), 2),
-                completion_rate=round(percentile([x.completion_rate for x in items], 50.0), 4),
+                output_tps=output_tps,
+                wall_s=wall_s,
+                completion_rate=completion_rate,
+                error_rate=error_rate,
                 prompt_tokens=base.prompt_tokens,
                 output_tokens=base.output_tokens,
                 concurrency=base.concurrency,
                 prefix_hit_ratio=base.prefix_hit_ratio,
                 scenario_name=base.scenario_name,
+                weight=base.weight,
+                effective_slo=base.effective_slo,
+                slo_override_applied=base.slo_override_applied,
+                goodput=merged_gp,
             )
         )
     return merged
@@ -236,6 +299,8 @@ def run_multi_fidelity_funnel(
             evalith_version=EVALITH_VERSION,
             run_id=run_id,
             suite_id=suite.suite_id,
+            suite_digest=suite.compute_digest(),
+            protocol_version=suite.protocol_version,
             fingerprint=fingerprint,
             gates=gate_res,
             logprob_drift=lp_drift,
@@ -249,6 +314,7 @@ def run_multi_fidelity_funnel(
             reasons=reasons,
         )
 
+    suite_digest = suite.compute_digest()
     builder = CalibratedPromptBuilder.calibrate(client)
     l1_verdict: ComparisonVerdict | None = None
     probe_ids = set(l1_probe_ids or [])
@@ -257,9 +323,12 @@ def run_multi_fidelity_funnel(
         if probe_scenarios:
             probe_suite = SuiteSpec(
                 suite_id=suite.suite_id,
+                protocol_version=suite.protocol_version,
+                slo=suite.slo,
                 scenarios=probe_scenarios,
                 cold_jit_ratio_threshold=suite.cold_jit_ratio_threshold,
             )
+            probe_digest = probe_suite.compute_digest()
             probe_metrics, probe_jit = run_suite_scenarios(
                 client,
                 probe_suite,
@@ -271,9 +340,12 @@ def run_multi_fidelity_funnel(
                 evalith_version=EVALITH_VERSION,
                 run_id=f"{run_id}-l1",
                 suite_id=probe_suite.suite_id,
+                suite_digest=probe_digest,
+                protocol_version=probe_suite.protocol_version,
                 fingerprint=fingerprint,
                 gates=gate_res,
                 scenarios=probe_metrics,
+                goodput=aggregate_goodput_summaries(probe_metrics),
                 cold_jit_findings=probe_jit,
                 logprob_drift=lp_drift,
             )
@@ -283,14 +355,27 @@ def run_multi_fidelity_funnel(
                 max_tpot_regression_pct=pol.max_tpot_regression_pct,
                 min_weighted_tps_gain_pct=l1_min_tps_gain_pct,
                 min_completion_rate=pol.min_completion_rate,
+                strict_evidence=pol.strict_evidence,
+                require_trusted_suite=pol.require_trusted_suite,
             )
             inc_probe_scenarios = [s for s in incumbent.scenarios if s.scenario_id in probe_ids]
+            inc_probe_updates: dict[str, object] = {
+                "scenarios": inc_probe_scenarios,
+                "goodput": aggregate_goodput_summaries(inc_probe_scenarios),
+            }
+            if incumbent.suite_digest == suite_digest:
+                inc_probe_updates["suite_digest"] = probe_digest
             inc_probe = (
-                incumbent.model_copy(update={"scenarios": inc_probe_scenarios, "goodput": None})
+                incumbent.model_copy(update=inc_probe_updates)
                 if inc_probe_scenarios
                 else incumbent
             )
-            l1_verdict = evaluate_verdict(probe_receipt, incumbent=inc_probe, policy=l1_policy)
+            l1_verdict = evaluate_verdict(
+                probe_receipt,
+                incumbent=inc_probe,
+                policy=l1_policy,
+                trusted_suite=probe_suite,
+            )
             if l1_verdict.status == VerdictStatus.REJECTED:
                 return FunnelResultV1(
                     stopped_stage="L1",
@@ -325,9 +410,12 @@ def run_multi_fidelity_funnel(
         evalith_version=EVALITH_VERSION,
         run_id=run_id,
         suite_id=suite.suite_id,
+        suite_digest=suite_digest,
+        protocol_version=suite.protocol_version,
         fingerprint=fingerprint,
         gates=gate_res,
         scenarios=merged_metrics,
+        goodput=aggregate_goodput_summaries(merged_metrics),
         cold_jit_findings=all_jit,
         telemetry_anomalies=detect_telemetry_anomalies(merged_metrics, source="candidate"),
         logprob_drift=lp_drift,
@@ -339,6 +427,7 @@ def run_multi_fidelity_funnel(
         competitor=competitor,
         policy=pol,
         scenario_weights=weights,
+        trusted_suite=suite,
     )
 
     ci_interval: BootstrapInterval | None = None

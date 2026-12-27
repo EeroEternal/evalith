@@ -411,8 +411,9 @@ def run_suite_scenarios(
     metrics_list: list[ScenarioMetrics] = []
     jit_findings: list[ColdJitFinding] = []
 
+    has_slo_override = slo_override is not None and slo_override.is_configured()
     for idx, spec in enumerate(suite.scenarios):
-        active_slo = slo_override or spec.slo or suite.slo
+        active_slo = slo_override if has_slo_override else (spec.slo or suite.slo)
         first = _run_scenario_once(
             client,
             spec,
@@ -420,6 +421,7 @@ def run_suite_scenarios(
             seed_base=10_000 * (idx + 1),
             nonce_prefix=f"{run_nonce}-{idx}-a",
             slo=active_slo,
+            slo_override_applied=has_slo_override,
         )
         selected = first
         if spec.cold_jit_check and first.completed_requests > 0:
@@ -430,6 +432,7 @@ def run_suite_scenarios(
                 seed_base=10_000 * (idx + 1) + 5000,
                 nonce_prefix=f"{run_nonce}-{idx}-b",
                 slo=active_slo,
+                slo_override_applied=has_slo_override,
             )
             if warm.ttft_mean_ms > 0 and (first.ttft_mean_ms / warm.ttft_mean_ms) >= suite.cold_jit_ratio_threshold:
                 ratio = first.ttft_mean_ms / warm.ttft_mean_ms
@@ -462,6 +465,7 @@ def _run_scenario_once(
     seed_base: int,
     nonce_prefix: str,
     slo: SloSpec | None = None,
+    slo_override_applied: bool = False,
 ) -> ScenarioMetrics:
     n_req = spec.num_requests or spec.concurrency
     prompts: list[str] = []
@@ -519,7 +523,13 @@ def _run_scenario_once(
                 )
             )
     wall_s = max(1e-6, time.perf_counter() - t0)
-    return aggregate_scenario_metrics(spec, results, wall_s, slo=slo)
+    return aggregate_scenario_metrics(
+        spec,
+        results,
+        wall_s,
+        slo=slo,
+        slo_override_applied=slo_override_applied,
+    )
 
 
 def aggregate_scenario_metrics(
@@ -528,10 +538,12 @@ def aggregate_scenario_metrics(
     wall_s: float,
     *,
     slo: SloSpec | None = None,
+    slo_override_applied: bool = False,
 ) -> ScenarioMetrics:
     ok_res = [r for r in results if r.ok]
     n_total = len(results)
     n_ok = len(ok_res)
+    n_failed = n_total - n_ok
     ttfts = [r.ttft_ms for r in ok_res]
     tpots = [r.tpot_ms for r in ok_res]
     e2els = [r.wall_s * 1000.0 for r in ok_res]
@@ -546,19 +558,28 @@ def aggregate_scenario_metrics(
     ]
     eff_stats = compute_effective_concurrency(intervals)
 
-    wall_s_stored = round(wall_s, 4) if wall_s > 0.0 else 0.0
+    wall_s_stored = (
+        round(wall_s, 4)
+        if wall_s >= 1e-4
+        else (round(wall_s, 6) if wall_s > 0.0 else 0.0)
+    )
     active_slo = slo or spec.slo
+    effective_slo = active_slo if (active_slo is not None and active_slo.is_configured()) else None
     goodput = (
-        compute_goodput_summary(results, wall_s_stored if wall_s_stored > 0.0 else wall_s, active_slo)
-        if active_slo is not None and active_slo.is_configured()
+        compute_goodput_summary(results, wall_s_stored if wall_s_stored > 0.0 else wall_s, effective_slo)
+        if effective_slo is not None
         else None
     )
+    completion_rate = round(n_ok / n_total, 4) if n_total else 0.0
+    error_rate = round(1.0 - completion_rate, 4) if n_total else 0.0
+    output_tps = round(tot_out / wall_s_stored, 2) if wall_s_stored > 0.0 else 0.0
 
     return ScenarioMetrics(
         scenario_id=spec.scenario_id,
         title=spec.title,
         num_requests=n_total,
         completed_requests=n_ok,
+        failed_requests=n_failed,
         avg_input_tokens=round(sum(r.prompt_tokens for r in ok_res) / n_ok, 1) if n_ok else 0.0,
         avg_cached_tokens=round(sum(r.cached_tokens for r in ok_res) / n_ok, 1) if n_ok else 0.0,
         total_output_tokens=tot_out,
@@ -570,15 +591,18 @@ def aggregate_scenario_metrics(
         tpot_p90_ms=round(percentile(tpots, 90.0), 2),
         tpot_p99_ms=round(percentile(tpots, 99.0), 2),
         itl_p99_ms=round(percentile(all_itls, 99.0), 2),
-        output_tps=round(tot_out / wall_s, 1),
+        output_tps=output_tps,
         wall_s=wall_s_stored,
-        completion_rate=round(n_ok / n_total, 4) if n_total else 0.0,
+        completion_rate=completion_rate,
+        error_rate=error_rate,
         prompt_tokens=spec.input_tokens,
         output_tokens=spec.output_tokens,
         concurrency=spec.concurrency,
         prefix_hit_ratio=spec.prefix_hit_ratio,
         scenario_name=spec.title,
         weight=spec.weight,
+        effective_slo=effective_slo,
+        slo_override_applied=slo_override_applied,
         e2el_mean_ms=round(sum(e2els) / n_ok, 1) if n_ok else None,
         e2el_p99_ms=round(percentile(e2els, 99.0), 1) if e2els else None,
         sse_gap_p50_ms=round(percentile(all_sse_gaps, 50.0), 2) if all_sse_gaps else None,
@@ -718,6 +742,9 @@ def run_suite_with_gates(
     if gate_table_cb is not None and (not skip_gates or gate_res.cases):
         gate_table_cb(gate_res)
 
+    applied_slo_override = (
+        slo_override if (slo_override is not None and slo_override.is_configured()) else None
+    )
     if (not skip_gates and not gate_res.passed) or pre_runtime_failed:
         receipt = ReceiptV1(
             evalith_version=evalith_version,
@@ -725,6 +752,7 @@ def run_suite_with_gates(
             suite_id=suite.suite_id,
             suite_digest=suite.compute_digest(),
             protocol_version=suite.protocol_version,
+            slo_override=applied_slo_override,
             fingerprint=resolved_fp,
             render_fingerprint=render_fp,
             gates=gate_res,
@@ -772,6 +800,7 @@ def run_suite_with_gates(
         suite_id=suite.suite_id,
         suite_digest=suite.compute_digest(),
         protocol_version=suite.protocol_version,
+        slo_override=applied_slo_override,
         fingerprint=resolved_fp,
         render_fingerprint=render_fp,
         gates=gate_res,

@@ -402,12 +402,16 @@ class ScenarioMetrics(BaseModel):
     output_tps: float
     wall_s: float
     completion_rate: float
+    failed_requests: int | None = None
+    error_rate: float | None = None
     prompt_tokens: int | None = None
     output_tokens: int | None = None
     concurrency: int | None = None
     prefix_hit_ratio: float | None = None
     scenario_name: str | None = None
     weight: float | None = Field(default=None, gt=0.0)
+    effective_slo: SloSpec | None = None
+    slo_override_applied: bool | None = None
     e2el_mean_ms: float | None = None
     e2el_p99_ms: float | None = None
     sse_gap_p50_ms: float | None = None
@@ -467,6 +471,11 @@ class TelemetryAnomaly(BaseModel):
         "GOODPUT_WALL_TIME_MISMATCH",
         "GOODPUT_SCENARIO_COUNT_MISMATCH",
         "GOODPUT_RECEIPT_AGGREGATE_MISMATCH",
+        "NON_FINITE_METRIC",
+        "OUTPUT_TPS_WALL_TIME_MISMATCH",
+        "COMPLETION_RATE_MISMATCH",
+        "TRUSTED_SLO_CONTRACT_VIOLATION",
+        "MISSING_SUITE_IDENTITY_EVIDENCE",
     ]
     message: str
     source: Literal["candidate", "incumbent", "competitor", "comparison"] = "candidate"
@@ -548,6 +557,7 @@ class ReceiptV1(BaseModel):
     suite_id: str
     suite_digest: str | None = None
     protocol_version: str | None = None
+    slo_override: SloSpec | None = None
     receipt_kind: Literal["certification", "measurement", "diagnostic"] = "certification"
     certification_eligible: bool = True
     certification_block_reasons: list[str] = Field(default_factory=list)
@@ -631,8 +641,16 @@ class RegressionPolicy(BaseModel):
     strict_evidence: bool = Field(
         default=False,
         description=(
-            "Require complete Goodput and render_fingerprint evidence on both candidate and "
-            "incumbent; reject missing, zero-sample, or incomplete evidence."
+            "Require complete Goodput, suite identity (suite_digest + protocol_version), and "
+            "render_fingerprint evidence on both candidate and incumbent; reject missing, "
+            "zero-sample, or incomplete evidence."
+        ),
+    )
+    require_trusted_suite: bool = Field(
+        default=False,
+        description=(
+            "Require trusted_suite to be provided to evaluate_verdict; reject comparisons "
+            "lacking an authoritative suite contract."
         ),
     )
     max_lost_kv_reuse_regression_pct: float = Field(

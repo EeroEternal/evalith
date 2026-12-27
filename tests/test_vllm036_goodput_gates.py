@@ -117,10 +117,16 @@ def _mk_scenario(
     itl_p99: float = 35.0,
     num_requests: int = 8,
     completed_requests: int | None = None,
-    wall_s: float = 10.0,
+    wall_s: float | None = None,
+    total_output_tokens: int | None = None,
+    failed_requests: int | None = None,
+    error_rate: float | None = None,
+    completion_rate: float | None = None,
     sse_gap_p99: float | None = None,
     sse_gap_max: float | None = None,
     goodput: GoodputSummary | None = None,
+    effective_slo: SloSpec | None = None,
+    slo_override_applied: bool | None = None,
     eff_conc_mean: float | None = None,
     eff_conc_wall_mean: float | None = None,
     stream_active_ratio: float | None = None,
@@ -133,14 +139,30 @@ def _mk_scenario(
     weight: float | None = None,
 ) -> ScenarioMetrics:
     comp_req = completed_requests if completed_requests is not None else num_requests
+    if wall_s is None:
+        resolved_tot_out = total_output_tokens if total_output_tokens is not None else 2048
+        resolved_wall_s = round(resolved_tot_out / tps, 4) if tps > 0.0 else 10.0
+    else:
+        resolved_wall_s = wall_s
+        resolved_tot_out = (
+            total_output_tokens
+            if total_output_tokens is not None
+            else (max(1, int(round(tps * wall_s))) if (wall_s > 0.0 and tps > 0.0) else 2048)
+        )
+    resolved_cr = (
+        completion_rate
+        if completion_rate is not None
+        else (round(comp_req / num_requests, 4) if num_requests > 0 else 0.0)
+    )
     return ScenarioMetrics(
         scenario_id=sid,
         title=f"Scenario {sid}",
         num_requests=num_requests,
         completed_requests=comp_req,
+        failed_requests=failed_requests,
         avg_input_tokens=1024.0,
         avg_cached_tokens=0.0,
-        total_output_tokens=2048,
+        total_output_tokens=resolved_tot_out,
         ttft_mean_ms=ttft,
         ttft_p50_ms=ttft,
         ttft_p90_ms=ttft,
@@ -150,14 +172,17 @@ def _mk_scenario(
         tpot_p99_ms=tpot,
         itl_p99_ms=itl_p99,
         output_tps=tps,
-        wall_s=wall_s,
-        completion_rate=round(comp_req / num_requests, 4) if num_requests > 0 else 0.0,
+        wall_s=resolved_wall_s,
+        completion_rate=resolved_cr,
+        error_rate=error_rate,
         prompt_tokens=prompt_tokens,
         output_tokens=output_tokens,
         concurrency=concurrency,
         prefix_hit_ratio=prefix_hit_ratio,
         scenario_name=scenario_name,
         weight=weight,
+        effective_slo=effective_slo,
+        slo_override_applied=slo_override_applied,
         sse_gap_p99_ms=sse_gap_p99,
         sse_gap_max_ms=sse_gap_max,
         goodput=goodput,
@@ -2259,17 +2284,19 @@ def test_r17_goodput_wall_time_scenario_counts_and_receipt_aggregate_consistency
     assert any("GOODPUT_SCENARIO_COUNT_MISMATCH" in r for r in v_more_pass.reasons)
 
     # 5. Receipt-level goodput aggregate contradicts sum of scenario goodputs -> GOODPUT_RECEIPT_AGGREGATE_MISMATCH -> REJECTED
-    inc_s1 = _mk_strict_scenario("s1", tps=200.0, wall_s=10.0, slo=slo)
-    inc_s2 = _mk_strict_scenario("s2", tps=200.0, wall_s=10.0, slo=slo)
+    inc_s1 = _mk_strict_scenario("s1", tps=200.0, wall_s=10.24, slo=slo)
+    inc_s2 = _mk_strict_scenario("s2", tps=200.0, wall_s=10.24, slo=slo)
     inc_pair = _mk_receipt(
         "v1-pair",
         [inc_s1, inc_s2],
         suite_id="base",
+        suite_digest="sha256:r17-pair",
+        protocol_version="proto.v1",
         render_fingerprint=rf1,
         goodput=aggregate_goodput_summaries([inc_s1, inc_s2]),
     )
-    c_s1 = _mk_strict_scenario("s1", tps=220.0, wall_s=9.309, slo=slo)
-    c_s2 = _mk_strict_scenario("s2", tps=220.0, wall_s=9.309, slo=slo)
+    c_s1 = _mk_strict_scenario("s1", tps=220.0, wall_s=9.3091, slo=slo)
+    c_s2 = _mk_strict_scenario("s2", tps=220.0, wall_s=9.3091, slo=slo)
 
     # 5a. Inflated receipt goodput_qps
     bad_agg_qps = GoodputSummary(
@@ -2280,7 +2307,15 @@ def test_r17_goodput_wall_time_scenario_counts_and_receipt_aggregate_consistency
         slo_spec=slo,
     )
     v_bad_agg_qps = evaluate_verdict(
-        _mk_receipt("v2-agg-qps", [c_s1, c_s2], suite_id="base", render_fingerprint=rf1, goodput=bad_agg_qps),
+        _mk_receipt(
+            "v2-agg-qps",
+            [c_s1, c_s2],
+            suite_id="base",
+            suite_digest="sha256:r17-pair",
+            protocol_version="proto.v1",
+            render_fingerprint=rf1,
+            goodput=bad_agg_qps,
+        ),
         incumbent=inc_pair,
         policy=strict_pol,
     )
@@ -2289,14 +2324,22 @@ def test_r17_goodput_wall_time_scenario_counts_and_receipt_aggregate_consistency
 
     # 5b. Wrong receipt total_requests/slo_passing_requests (8 instead of 16)
     bad_agg_cnt = GoodputSummary(
-        goodput_qps=round(8 / 18.618, 4),
+        goodput_qps=round(8 / 18.6182, 4),
         slo_pass_rate=1.0,
         total_requests=8,
         slo_passing_requests=8,
         slo_spec=slo,
     )
     v_bad_agg_cnt = evaluate_verdict(
-        _mk_receipt("v2-agg-cnt", [c_s1, c_s2], suite_id="base", render_fingerprint=rf1, goodput=bad_agg_cnt),
+        _mk_receipt(
+            "v2-agg-cnt",
+            [c_s1, c_s2],
+            suite_id="base",
+            suite_digest="sha256:r17-pair",
+            protocol_version="proto.v1",
+            render_fingerprint=rf1,
+            goodput=bad_agg_cnt,
+        ),
         incumbent=inc_pair,
         policy=strict_pol,
     )
@@ -2308,6 +2351,8 @@ def test_r17_goodput_wall_time_scenario_counts_and_receipt_aggregate_consistency
         "v2-good",
         [c_s1, c_s2],
         suite_id="base",
+        suite_digest="sha256:r17-pair",
+        protocol_version="proto.v1",
         render_fingerprint=rf1,
         goodput=aggregate_goodput_summaries([c_s1, c_s2]),
     )
@@ -2513,8 +2558,797 @@ def test_r22_unified_sse_gap_not_applicable_vs_insufficient_evidence_all_7_cases
         # Aborted stream (no [DONE]) via client
         mode["case"] = "aborted_stream"
         ab_res = client.chat_completion("hi", max_tokens=4, stream=True)
-        assert ab_res.stream_aborted is True and ab_res.stream_done is False
+        assert ab_res.ok is False and ab_res.stream_aborted is True and ab_res.stream_done is False
         ab_gp = compute_goodput_summary([ab_res], wall_s=ab_res.wall_s, slo=ttft_and_sse_slo)
         assert ab_gp.slo_passing_requests == 0 and ab_gp.insufficient_evidence_requests == 0
+    finally:
+        srv.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 7. Issue #221 Round-3 Regression Suites: 6-Stage Pipeline, R23, R24, R25, R29
+# ---------------------------------------------------------------------------
+
+
+def test_compare_six_stage_pipeline_explicit_and_ordered() -> None:
+    """Verify evaluate_verdict is organized into the 6 explicit, auditable pipeline stages."""
+    import evalith.compare as compare_mod
+
+    for stage_name in (
+        "_stage_receipt_validation",
+        "_stage_evidence_consistency",
+        "_stage_trusted_contract_validation",
+        "_stage_correctness_gates",
+        "_stage_performance_comparison",
+        "_stage_admission_decision",
+    ):
+        assert callable(getattr(compare_mod, stage_name, None)), f"missing {stage_name}"
+
+
+def test_r23_recompute_output_tps_and_completion_rate_both_sides() -> None:
+    """R23: recompute output_tps, goodput_qps, and completion/error rate on BOTH sides before gain."""
+    rf1 = "rf1:r23-recompute"
+    slo = SloSpec(ttft_ms=1000.0)
+    suite = SuiteSpec(
+        suite_id="r23_suite",
+        protocol_version="proto.v2",
+        slo=slo,
+        scenarios=[
+            ScenarioSpec(
+                scenario_id="s1",
+                title="Scenario s1",
+                input_tokens=1024,
+                output_tokens=256,
+                concurrency=8,
+                num_requests=8,
+                weight=1.0,
+            )
+        ],
+    )
+    digest = suite.compute_digest()
+    strict_pol = RegressionPolicy(strict_evidence=True, min_slo_pass_rate=0.99)
+
+    def _mk_r23_sc(
+        *,
+        tps: float = 200.0,
+        wall_s: float = 10.24,
+        total_output_tokens: int = 2048,
+        num_requests: int = 8,
+        completed_requests: int = 8,
+        failed_requests: int | None = 0,
+        completion_rate: float | None = None,
+        error_rate: float | None = None,
+    ) -> ScenarioMetrics:
+        gp = GoodputSummary(
+            goodput_qps=round(completed_requests / wall_s, 4) if wall_s > 0.0 else 0.0,
+            slo_pass_rate=round(completed_requests / num_requests, 4) if num_requests > 0 else 0.0,
+            total_requests=num_requests,
+            slo_passing_requests=completed_requests,
+            slo_spec=slo,
+        )
+        return _mk_scenario(
+            "s1",
+            tps=tps,
+            wall_s=wall_s,
+            total_output_tokens=total_output_tokens,
+            num_requests=num_requests,
+            completed_requests=completed_requests,
+            failed_requests=failed_requests,
+            completion_rate=completion_rate,
+            error_rate=error_rate,
+            goodput=gp,
+            prompt_tokens=1024,
+            output_tokens=256,
+            concurrency=8,
+            prefix_hit_ratio=0.0,
+            scenario_name="Scenario s1",
+            weight=1.0,
+        )
+
+    def _wrap(ver: str, sc: ScenarioMetrics) -> ReceiptV1:
+        return _mk_receipt(
+            ver,
+            [sc],
+            suite_id="r23_suite",
+            suite_digest=digest,
+            protocol_version="proto.v2",
+            render_fingerprint=rf1,
+            goodput=sc.goodput,
+        )
+
+    inc_valid = _wrap("v1", _mk_r23_sc(tps=200.0, wall_s=10.24, total_output_tokens=2048))
+
+    # 1. Exact R23 repro: inflated candidate output_tps (200 -> 2000) with unchanged tokens/wall -> REJECTED
+    cand_inflated = _wrap("v2-inflated", _mk_r23_sc(tps=2000.0, wall_s=10.24, total_output_tokens=2048))
+    v_inf = evaluate_verdict(cand_inflated, incumbent=inc_valid, policy=strict_pol, trusted_suite=suite)
+    assert v_inf.status == VerdictStatus.REJECTED
+    assert any("OUTPUT_TPS_WALL_TIME_MISMATCH" in r and "candidate" in r for r in v_inf.reasons)
+    assert any(a.code == "OUTPUT_TPS_WALL_TIME_MISMATCH" for a in v_inf.telemetry_anomalies)
+    # Verified/recomputed gain must be 0.0% (NOT +900.00%!)
+    assert v_inf.weighted_tps_gain_pct == 0.0
+
+    # 2. Symmetric tamper: deflated incumbent output_tps (200 -> 20) with unchanged tokens/wall -> REJECTED
+    inc_deflated = _wrap("v1-deflated", _mk_r23_sc(tps=20.0, wall_s=10.24, total_output_tokens=2048))
+    cand_same = _wrap("v2-same", _mk_r23_sc(tps=200.0, wall_s=10.24, total_output_tokens=2048))
+    v_def = evaluate_verdict(cand_same, incumbent=inc_deflated, policy=strict_pol, trusted_suite=suite)
+    assert v_def.status == VerdictStatus.REJECTED
+    assert any("OUTPUT_TPS_WALL_TIME_MISMATCH" in r and "incumbent" in r for r in v_def.reasons)
+    assert v_def.weighted_tps_gain_pct == 0.0
+
+    # 3. Non-positive wall_s (0.0 and -2.0) -> REJECTED
+    for bad_wall in (0.0, -2.0):
+        cand_bad_wall = _wrap("v2-badwall", _mk_r23_sc(tps=220.0, wall_s=bad_wall))
+        v_bw = evaluate_verdict(cand_bad_wall, incumbent=inc_valid, policy=strict_pol, trusted_suite=suite)
+        assert v_bw.status == VerdictStatus.REJECTED
+        assert any("OUTPUT_TPS_WALL_TIME_MISMATCH" in r for r in v_bw.reasons)
+
+    # 4. Non-finite wall_s / output_tps (NaN / Inf) -> REJECTED with NON_FINITE_METRIC
+    for bad_val in (float("nan"), float("inf")):
+        bad_nan_sc = _mk_r23_sc(tps=220.0, wall_s=9.3091).model_copy(update={"output_tps": bad_val})
+        v_nan = evaluate_verdict(
+            _wrap("v2-nan", bad_nan_sc), incumbent=inc_valid, policy=strict_pol, trusted_suite=suite
+        )
+        assert v_nan.status == VerdictStatus.REJECTED
+        assert any("NON_FINITE_METRIC" in r for r in v_nan.reasons)
+
+        bad_wall_nf = _mk_r23_sc(tps=220.0, wall_s=9.3091).model_copy(update={"wall_s": bad_val})
+        v_wnf = evaluate_verdict(
+            _wrap("v2-wnf", bad_wall_nf), incumbent=inc_valid, policy=strict_pol, trusted_suite=suite
+        )
+        assert v_wnf.status == VerdictStatus.REJECTED
+        assert any("NON_FINITE_METRIC" in r for r in v_wnf.reasons)
+
+    # 5. Contradictory completion_rate, error_rate, and failed_requests -> REJECTED with COMPLETION_RATE_MISMATCH
+    cand_bad_err = _wrap(
+        "v2-err",
+        _mk_r23_sc(
+            tps=220.0,
+            wall_s=round(2048 / 220.0, 4),
+            num_requests=8,
+            completed_requests=8,
+            failed_requests=0,
+            completion_rate=1.0,
+            error_rate=0.5,
+        ),
+    )
+    v_err = evaluate_verdict(cand_bad_err, incumbent=inc_valid, policy=strict_pol, trusted_suite=suite)
+    assert v_err.status == VerdictStatus.REJECTED
+    assert any("COMPLETION_RATE_MISMATCH" in r for r in v_err.reasons)
+
+    cand_bad_cr = _wrap(
+        "v2-cr",
+        _mk_r23_sc(
+            tps=220.0,
+            wall_s=round(2048 / 220.0, 4),
+            num_requests=8,
+            completed_requests=6,
+            failed_requests=2,
+            completion_rate=1.0,
+            error_rate=0.0,
+        ),
+    )
+    v_cr = evaluate_verdict(cand_bad_cr, incumbent=inc_valid, policy=strict_pol, trusted_suite=suite)
+    assert v_cr.status == VerdictStatus.REJECTED
+    assert any("COMPLETION_RATE_MISMATCH" in r for r in v_cr.reasons)
+
+    cand_bad_failed = _wrap(
+        "v2-failcnt",
+        _mk_r23_sc(
+            tps=220.0,
+            wall_s=round(2048 / 220.0, 4),
+            num_requests=8,
+            completed_requests=8,
+            failed_requests=3,
+            completion_rate=1.0,
+            error_rate=0.0,
+        ),
+    )
+    v_fc = evaluate_verdict(cand_bad_failed, incumbent=inc_valid, policy=strict_pol, trusted_suite=suite)
+    assert v_fc.status == VerdictStatus.REJECTED
+    assert any("COMPLETION_RATE_MISMATCH" in r for r in v_fc.reasons)
+
+    # 6. Runner consistency: aggregate_scenario_metrics produces matching tps, wall_s, goodput_qps, error_rate
+    res_batch = [_mk_result(ok=True, ttft_ms=80.0, tpot_ms=10.0, wall_s=1.0, completion_tokens=256) for _ in range(8)]
+    runner_sc = aggregate_scenario_metrics(suite.scenarios[0], res_batch, wall_s=9.309123, slo=slo)
+    assert runner_sc.failed_requests == 0
+    assert runner_sc.error_rate == 0.0
+    assert runner_sc.completion_rate == 1.0
+    assert runner_sc.output_tps == round(2048 / runner_sc.wall_s, 2)
+    assert runner_sc.effective_slo == slo
+
+    # 7. Valid control (200 -> 220 with matching wall_s) -> ACCEPTED
+    cand_valid = _wrap(
+        "v2-valid",
+        _mk_r23_sc(tps=220.0, wall_s=round(2048 / 220.0, 4), total_output_tokens=2048, error_rate=0.0),
+    )
+    v_ok = evaluate_verdict(cand_valid, incumbent=inc_valid, policy=strict_pol, trusted_suite=suite)
+    assert v_ok.status == VerdictStatus.ACCEPTED, v_ok.reasons
+    assert v_ok.weighted_tps_gain_pct == 10.0
+
+
+def test_r24_trusted_suite_enforces_effective_slo_contract_both_sides() -> None:
+    """R24: trusted_suite enforces authoritative effective SLO on BOTH candidate & incumbent."""
+    rf1 = "rf1:r24-slo"
+    strict_slo = SloSpec(ttft_ms=1000.0)
+    relaxed_slo = SloSpec(ttft_ms=5000.0)
+    suite = SuiteSpec(
+        suite_id="r24_suite",
+        protocol_version="proto.v2",
+        slo=strict_slo,
+        scenarios=[
+            ScenarioSpec(
+                scenario_id="s1",
+                title="Scenario s1",
+                input_tokens=1024,
+                output_tokens=256,
+                concurrency=8,
+                num_requests=8,
+                weight=1.0,
+            )
+        ],
+    )
+    digest = suite.compute_digest()
+    strict_pol = RegressionPolicy(strict_evidence=True, min_slo_pass_rate=0.99)
+
+    def _mk_pair(slo_val: SloSpec | None) -> tuple[ReceiptV1, ReceiptV1]:
+        inc_wall = 10.24
+        cand_wall = round(2048 / 220.0, 4)
+        inc_gp = (
+            GoodputSummary(
+                goodput_qps=round(8 / inc_wall, 4),
+                slo_pass_rate=1.0,
+                total_requests=8,
+                slo_passing_requests=8,
+                slo_spec=slo_val,
+            )
+            if slo_val is not None
+            else None
+        )
+        cand_gp = (
+            GoodputSummary(
+                goodput_qps=round(8 / cand_wall, 4),
+                slo_pass_rate=1.0,
+                total_requests=8,
+                slo_passing_requests=8,
+                slo_spec=slo_val,
+            )
+            if slo_val is not None
+            else None
+        )
+        inc_sc = _mk_scenario(
+            "s1",
+            tps=200.0,
+            wall_s=inc_wall,
+            total_output_tokens=2048,
+            goodput=inc_gp,
+            effective_slo=slo_val,
+            prompt_tokens=1024,
+            output_tokens=256,
+            concurrency=8,
+            prefix_hit_ratio=0.0,
+            scenario_name="Scenario s1",
+            weight=1.0,
+        )
+        cand_sc = _mk_scenario(
+            "s1",
+            tps=220.0,
+            wall_s=cand_wall,
+            total_output_tokens=2048,
+            goodput=cand_gp,
+            effective_slo=slo_val,
+            prompt_tokens=1024,
+            output_tokens=256,
+            concurrency=8,
+            prefix_hit_ratio=0.0,
+            scenario_name="Scenario s1",
+            weight=1.0,
+        )
+        inc_r = _mk_receipt(
+            "v1", [inc_sc], suite_id="r24_suite", suite_digest=digest, protocol_version="proto.v2",
+            render_fingerprint=rf1, goodput=inc_gp,
+        )
+        cand_r = _mk_receipt(
+            "v2", [cand_sc], suite_id="r24_suite", suite_digest=digest, protocol_version="proto.v2",
+            render_fingerprint=rf1, goodput=cand_gp,
+        )
+        return inc_r, cand_r
+
+    # 1. Exact R24 repro: BOTH sides relax 1000ms -> 5000ms with matching digest -> REJECTED!
+    inc_relaxed, cand_relaxed = _mk_pair(relaxed_slo)
+    v_relaxed = evaluate_verdict(
+        cand_relaxed, incumbent=inc_relaxed, policy=strict_pol, trusted_suite=suite
+    )
+    assert v_relaxed.status == VerdictStatus.REJECTED
+    assert any("TRUSTED_SLO_CONTRACT_VIOLATION" in r and "candidate" in r for r in v_relaxed.reasons)
+    assert any("TRUSTED_SLO_CONTRACT_VIOLATION" in r and "incumbent" in r for r in v_relaxed.reasons)
+    assert any(a.code == "TRUSTED_SLO_CONTRACT_VIOLATION" for a in v_relaxed.telemetry_anomalies)
+
+    # 2. Both sides drop required ttft_ms (keep only tpot_ms) -> REJECTED!
+    inc_drop, cand_drop = _mk_pair(SloSpec(tpot_ms=25.0))
+    v_drop = evaluate_verdict(cand_drop, incumbent=inc_drop, policy=strict_pol, trusted_suite=suite)
+    assert v_drop.status == VerdictStatus.REJECTED
+    assert any("TRUSTED_SLO_CONTRACT_VIOLATION" in r for r in v_drop.reasons)
+
+    # 3. Legitimate explicit effective_slo_override=5000ms passed to judge -> ACCEPTED!
+    v_override = evaluate_verdict(
+        cand_relaxed,
+        incumbent=inc_relaxed,
+        policy=strict_pol,
+        trusted_suite=suite,
+        effective_slo_override=relaxed_slo,
+    )
+    assert v_override.status == VerdictStatus.ACCEPTED, v_override.reasons
+
+    # 4. Matching 1000ms control -> ACCEPTED!
+    inc_ok, cand_ok = _mk_pair(strict_slo)
+    v_ok = evaluate_verdict(cand_ok, incumbent=inc_ok, policy=strict_pol, trusted_suite=suite)
+    assert v_ok.status == VerdictStatus.ACCEPTED, v_ok.reasons
+
+    # 5. Runner records effective_slo + slo_override auditability while keeping base suite_digest
+    class _FastHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("X-Render-Fingerprint", rf1)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not req.get("stream", False):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "choices": [{"message": {"content": "1591"}}],
+                            "usage": {"prompt_tokens": 64, "completion_tokens": 4},
+                        }
+                    ).encode()
+                )
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n')
+            self.wfile.write(
+                b'data: {"choices":[{"delta":{"content":"b"},"finish_reason":"stop"}],"usage":{"prompt_tokens":64,"completion_tokens":2}}\n\n'
+            )
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    mini_suite = SuiteSpec(
+        suite_id="r24_runner",
+        protocol_version="proto.v2",
+        slo=strict_slo,
+        gates=[
+            GateCaseSpec(
+                case_id="math",
+                kind="greedy_exact",
+                prompt="Compute 37 * 43",
+                expected_substring="1591",
+            )
+        ],
+        scenarios=[
+            ScenarioSpec(
+                scenario_id="s1",
+                title="S1",
+                input_tokens=32,
+                output_tokens=2,
+                concurrency=1,
+                num_requests=1,
+            )
+        ],
+    )
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _FastHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        client = OpenAIEndpointClient(f"http://127.0.0.1:{srv.server_address[1]}", "m")
+        fp = EngineFingerprint(engine="xengine", version="v1", model="m", hardware="h")
+        rec_ovr, aborted = run_suite_with_gates(
+            client,
+            mini_suite,
+            fp,
+            run_id="r24-ovr",
+            slo_override=relaxed_slo,
+            builder=CalibratedPromptBuilder(1.0),
+        )
+        assert not aborted
+        assert rec_ovr.suite_digest == mini_suite.compute_digest()
+        assert rec_ovr.slo_override == relaxed_slo
+        assert rec_ovr.scenarios[0].effective_slo == relaxed_slo
+        assert rec_ovr.scenarios[0].slo_override_applied is True
+        assert rec_ovr.scenarios[0].goodput is not None
+        assert rec_ovr.scenarios[0].goodput.slo_spec == relaxed_slo
+    finally:
+        srv.shutdown()
+
+
+def test_r25_strict_suite_identity_and_cli_funnel_trusted_suite_wiring(tmp_path: Path) -> None:
+    """R25: strict mode rejects both-sides missing suite identity; CLI & Funnel wire trusted_suite."""
+    from evalith.funnel import run_multi_fidelity_funnel
+
+    rf1 = "rf1:r25-id"
+    slo = SloSpec(ttft_ms=1000.0)
+    suite = SuiteSpec(
+        suite_id="r25_suite",
+        protocol_version="proto.v2",
+        slo=slo,
+        gates=[
+            GateCaseSpec(
+                case_id="math",
+                kind="greedy_exact",
+                prompt="Compute 37 * 43",
+                expected_substring="1591",
+            )
+        ],
+        scenarios=[
+            ScenarioSpec(
+                scenario_id="s1",
+                title="Scenario s1",
+                input_tokens=1024,
+                output_tokens=256,
+                concurrency=8,
+                num_requests=8,
+                weight=1.0,
+            )
+        ],
+    )
+    digest = suite.compute_digest()
+    strict_pol = RegressionPolicy(strict_evidence=True, min_slo_pass_rate=0.99)
+
+    inc_sc = _mk_strict_scenario("s1", tps=200.0, wall_s=10.24, slo=slo)
+    cand_sc = _mk_strict_scenario("s1", tps=220.0, wall_s=round(2048 / 220.0, 4), slo=slo)
+
+    # 1. Exact R25 repro: BOTH sides missing suite_digest & protocol_version -> REJECTED (with & without trusted_suite)
+    inc_none = _mk_receipt(
+        "v1", [inc_sc], suite_id="r25_suite", suite_digest=None, protocol_version=None,
+        render_fingerprint=rf1, goodput=inc_sc.goodput,
+    )
+    cand_none = _mk_receipt(
+        "v2", [cand_sc], suite_id="r25_suite", suite_digest=None, protocol_version=None,
+        render_fingerprint=rf1, goodput=cand_sc.goodput,
+    )
+    v_both_none_no_suite = evaluate_verdict(cand_none, incumbent=inc_none, policy=strict_pol)
+    assert v_both_none_no_suite.status == VerdictStatus.REJECTED
+    assert any("MISSING_SUITE_IDENTITY_EVIDENCE" in r for r in v_both_none_no_suite.reasons)
+
+    v_both_none_with_suite = evaluate_verdict(
+        cand_none, incumbent=inc_none, policy=strict_pol, trusted_suite=suite
+    )
+    assert v_both_none_with_suite.status == VerdictStatus.REJECTED
+    assert any("MISSING_SUITE_IDENTITY_EVIDENCE" in r for r in v_both_none_with_suite.reasons)
+
+    # 2. One-side missing identity -> REJECTED
+    inc_full = _mk_receipt(
+        "v1", [inc_sc], suite_id="r25_suite", suite_digest=digest, protocol_version="proto.v2",
+        render_fingerprint=rf1, goodput=inc_sc.goodput,
+    )
+    cand_full = _mk_receipt(
+        "v2", [cand_sc], suite_id="r25_suite", suite_digest=digest, protocol_version="proto.v2",
+        render_fingerprint=rf1, goodput=cand_sc.goodput,
+    )
+    v_one_side = evaluate_verdict(
+        cand_none, incumbent=inc_full, policy=strict_pol, trusted_suite=suite
+    )
+    assert v_one_side.status == VerdictStatus.REJECTED
+    assert any("MISSING_SUITE_IDENTITY_EVIDENCE" in r for r in v_one_side.reasons)
+
+    # 3. require_trusted_suite=True without trusted_suite -> REJECTED
+    v_req_suite = evaluate_verdict(
+        cand_full,
+        incumbent=inc_full,
+        policy=RegressionPolicy(strict_evidence=True, require_trusted_suite=True),
+    )
+    assert v_req_suite.status == VerdictStatus.REJECTED
+    assert any("MISSING_SUITE_IDENTITY_EVIDENCE" in r for r in v_req_suite.reasons)
+
+    # 4. Full match -> ACCEPTED; digest/protocol mismatch -> REJECTED
+    v_match = evaluate_verdict(cand_full, incumbent=inc_full, policy=strict_pol, trusted_suite=suite)
+    assert v_match.status == VerdictStatus.ACCEPTED, v_match.reasons
+
+    cand_bad_digest = cand_full.model_copy(update={"suite_digest": "sha256:tampered"})
+    v_bad_digest = evaluate_verdict(
+        cand_bad_digest, incumbent=inc_full, policy=strict_pol, trusted_suite=suite
+    )
+    assert v_bad_digest.status == VerdictStatus.REJECTED
+    assert any("SUITE_IDENTITY_MISMATCH" in r for r in v_bad_digest.reasons)
+
+    # 5. Non-strict legacy comparison remains backward compatible
+    v_legacy_ok = evaluate_verdict(cand_none, incumbent=inc_none, policy=RegressionPolicy())
+    assert v_legacy_ok.status == VerdictStatus.ACCEPTED
+
+    # 6. CLI `evalith compare --suite <yaml/json> --strict-evidence` wires trusted_suite
+    suite_file = tmp_path / "r25_suite.json"
+    suite_file.write_text(suite.model_dump_json(indent=2), encoding="utf-8")
+    inc_p = tmp_path / "inc.json"
+    cand_p = tmp_path / "cand.json"
+    cand_none_p = tmp_path / "cand_none.json"
+    inc_none_p = tmp_path / "inc_none.json"
+    save_receipt(inc_full, inc_p)
+    save_receipt(cand_full, cand_p)
+    save_receipt(cand_none, cand_none_p)
+    save_receipt(inc_none, inc_none_p)
+
+    cli = CliRunner()
+    res_ok = cli.invoke(
+        app,
+        ["compare", str(cand_p), "--incumbent", str(inc_p), "--suite", str(suite_file), "--strict-evidence"],
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    assert "ACCEPTED" in res_ok.output
+
+    # CLI rejects both-sides missing identity under --strict-evidence
+    res_miss = cli.invoke(
+        app,
+        ["compare", str(cand_none_p), "--incumbent", str(inc_none_p), "--suite", str(suite_file), "--strict-evidence"],
+    )
+    assert res_miss.exit_code == 1, res_miss.output
+    assert "MISSING_SUITE_IDENTITY_EVIDENCE" in res_miss.output
+
+    # CLI catches BOTH sides relaxing SLO 1000ms -> 5000ms via --suite
+    relaxed_slo = SloSpec(ttft_ms=5000.0)
+    inc_rel_sc = _mk_strict_scenario("s1", tps=200.0, wall_s=10.24, slo=relaxed_slo)
+    cand_rel_sc = _mk_strict_scenario("s1", tps=220.0, wall_s=round(2048 / 220.0, 4), slo=relaxed_slo)
+    inc_rel_p = tmp_path / "inc_rel.json"
+    cand_rel_p = tmp_path / "cand_rel.json"
+    save_receipt(
+        _mk_receipt("v1", [inc_rel_sc], suite_id="r25_suite", suite_digest=digest, protocol_version="proto.v2", render_fingerprint=rf1, goodput=inc_rel_sc.goodput),
+        inc_rel_p,
+    )
+    save_receipt(
+        _mk_receipt("v2", [cand_rel_sc], suite_id="r25_suite", suite_digest=digest, protocol_version="proto.v2", render_fingerprint=rf1, goodput=cand_rel_sc.goodput),
+        cand_rel_p,
+    )
+    res_rel = cli.invoke(
+        app,
+        ["compare", str(cand_rel_p), "--incumbent", str(inc_rel_p), "--suite", str(suite_file), "--strict-evidence"],
+    )
+    assert res_rel.exit_code == 1, res_rel.output
+    assert "TRUSTED_SLO_CONTRACT_VIOLATION" in res_rel.output
+
+    # 7. CLI `evalith run` and Funnel wire trusted_suite
+    class _RunHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("X-Render-Fingerprint", rf1)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not req.get("stream", False):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "choices": [{"message": {"content": "1591"}}],
+                            "usage": {"prompt_tokens": 32, "completion_tokens": 4},
+                        }
+                    ).encode()
+                )
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"t1"}}]}\n\n')
+            self.wfile.write(
+                b'data: {"choices":[{"delta":{"content":"t2"},"finish_reason":"stop"}],"usage":{"prompt_tokens":32,"completion_tokens":2}}\n\n'
+            )
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    mini_suite = SuiteSpec(
+        suite_id="r25_mini",
+        protocol_version="proto.v2",
+        slo=SloSpec(ttft_ms=1000.0),
+        gates=[
+            GateCaseSpec(
+                case_id="math",
+                kind="greedy_exact",
+                prompt="Compute 37 * 43",
+                expected_substring="1591",
+            )
+        ],
+        scenarios=[
+            ScenarioSpec(
+                scenario_id="s1",
+                title="Scenario s1",
+                input_tokens=32,
+                output_tokens=2,
+                concurrency=1,
+                num_requests=1,
+            ),
+            ScenarioSpec(
+                scenario_id="s2",
+                title="Scenario s2",
+                input_tokens=32,
+                output_tokens=2,
+                concurrency=1,
+                num_requests=1,
+            ),
+        ],
+    )
+    mini_digest = mini_suite.compute_digest()
+    mini_suite_p = tmp_path / "mini_suite.json"
+    mini_suite_p.write_text(mini_suite.model_dump_json(indent=2), encoding="utf-8")
+
+    # Incumbent with relaxed 5000ms SLO (violating mini_suite's 1000ms trusted SLO!)
+    bad_inc_s1 = _mk_strict_scenario(
+        "s1", tps=1.0, wall_s=2.0, num_requests=1, slo=SloSpec(ttft_ms=5000.0),
+        prompt_tokens=32, output_tokens=2, concurrency=1,
+    )
+    bad_inc_s2 = _mk_strict_scenario(
+        "s2", tps=1.0, wall_s=2.0, num_requests=1, slo=SloSpec(ttft_ms=5000.0),
+        prompt_tokens=32, output_tokens=2, concurrency=1,
+    )
+    bad_inc = _mk_receipt(
+        "v1-bad-slo",
+        [bad_inc_s1, bad_inc_s2],
+        suite_id="r25_mini",
+        suite_digest=mini_digest,
+        protocol_version="proto.v2",
+        render_fingerprint=rf1,
+        goodput=aggregate_goodput_summaries([bad_inc_s1, bad_inc_s2]),
+    )
+    bad_inc_p = tmp_path / "bad_inc.json"
+    save_receipt(bad_inc, bad_inc_p)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _RunHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        # `evalith run` passes trusted_suite=spec -> rejects bad_inc's relaxed SLO!
+        res_run = cli.invoke(
+            app,
+            [
+                "run",
+                "--endpoint",
+                url,
+                "--model",
+                "m",
+                "--suite",
+                str(mini_suite_p),
+                "--incumbent",
+                str(bad_inc_p),
+                "--strict-evidence",
+            ],
+        )
+        assert res_run.exit_code == 1, res_run.output
+        assert "TRUSTED_SLO_CONTRACT_VIOLATION" in res_run.output
+
+        # Funnel L1 probe passes trusted_suite=probe_suite -> rejects bad_inc at L1!
+        client = OpenAIEndpointClient(url, "m")
+        fp = EngineFingerprint(engine="xengine", version="v2", model="m", hardware="h", render_fingerprint=rf1)
+        f_bad = run_multi_fidelity_funnel(
+            client,
+            mini_suite,
+            fp,
+            run_id="f-r25-bad",
+            l1_probe_ids=["s1"],
+            incumbent=bad_inc,
+            policy=RegressionPolicy(strict_evidence=True),
+        )
+        assert f_bad.stopped_stage == "L1"
+        assert f_bad.status == VerdictStatus.REJECTED
+        assert any("TRUSTED_SLO_CONTRACT_VIOLATION" in r for r in f_bad.reasons)
+
+        # Funnel with valid matching incumbent -> passes L1 and ACCEPTED at L2!
+        good_inc_s1 = _mk_strict_scenario(
+            "s1", tps=1.0, wall_s=2.0, num_requests=1, slo=SloSpec(ttft_ms=1000.0),
+            prompt_tokens=32, output_tokens=2, concurrency=1,
+        )
+        good_inc_s2 = _mk_strict_scenario(
+            "s2", tps=1.0, wall_s=2.0, num_requests=1, slo=SloSpec(ttft_ms=1000.0),
+            prompt_tokens=32, output_tokens=2, concurrency=1,
+        )
+        good_inc = _mk_receipt(
+            "v1-good",
+            [good_inc_s1, good_inc_s2],
+            suite_id="r25_mini",
+            suite_digest=mini_digest,
+            protocol_version="proto.v2",
+            render_fingerprint=rf1,
+            goodput=aggregate_goodput_summaries([good_inc_s1, good_inc_s2]),
+        )
+        f_ok = run_multi_fidelity_funnel(
+            client,
+            mini_suite,
+            fp,
+            run_id="f-r25-ok",
+            l1_probe_ids=["s1"],
+            incumbent=good_inc,
+            policy=RegressionPolicy(strict_evidence=True, min_weighted_tps_gain_pct=1.0),
+        )
+        assert f_ok.stopped_stage == "L2"
+        assert f_ok.status == VerdictStatus.ACCEPTED, f_ok.reasons
+        assert f_ok.l2_receipt is not None
+        assert f_ok.l2_receipt.suite_digest == mini_digest
+        assert f_ok.l2_receipt.protocol_version == "proto.v2"
+    finally:
+        srv.shutdown()
+
+
+def test_r29_shared_sse_byte_streams_abort_and_missing_done() -> None:
+    """R29: align OpenAI SSE abort finish_reasons and missing [DONE] byte-stream contract with Nebula."""
+    slo = SloSpec(ttft_ms=1000.0)
+    payload_box: dict[str, bytes] = {"body": b""}
+
+    class RawSSEHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(payload_box["body"])
+            self.wfile.flush()
+
+    def _sse_payload(finish_reason: str, *, include_done: bool) -> bytes:
+        chunks = [
+            f'data: {json.dumps({"choices": [{"delta": {"content": "hello "}}]})}\n\n',
+            f'data: {json.dumps({"choices": [{"delta": {"content": "world"}, "finish_reason": finish_reason}], "usage": {"prompt_tokens": 12, "completion_tokens": 2}})}\n\n',
+        ]
+        if include_done:
+            chunks.append("data: [DONE]\n\n")
+        return "".join(chunks).encode("utf-8")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), RawSSEHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        client = OpenAIEndpointClient(f"http://127.0.0.1:{srv.server_address[1]}", "mock-m")
+        spec = ScenarioSpec(
+            scenario_id="sse_r29", title="R29 SSE", input_tokens=16, output_tokens=2, concurrency=1, slo=slo
+        )
+
+        # 1. finish_reason="stop" + [DONE] -> ok=True, passes TTFT 1000ms SLO
+        payload_box["body"] = _sse_payload("stop", include_done=True)
+        res_ok = client.chat_completion("hi", max_tokens=4, stream=True)
+        assert res_ok.ok is True
+        assert res_ok.stream_aborted is False
+        assert res_ok.stream_done is True
+        assert res_ok.finish_reason == "stop"
+        gp_ok = compute_goodput_summary([res_ok], wall_s=max(1e-4, res_ok.wall_s), slo=slo)
+        assert gp_ok.slo_passing_requests == 1
+        assert gp_ok.slo_pass_rate == 1.0
+
+        # 2. All abort/error/cancel/failed/timeout finish_reasons + [DONE] -> ok=False, stream_aborted=True, fails Goodput!
+        for bad_reason in ("abort", "aborted", "error", "cancelled", "canceled", "failed", "timeout"):
+            payload_box["body"] = _sse_payload(bad_reason, include_done=True)
+            res_abort = client.chat_completion("hi", max_tokens=4, stream=True)
+            assert res_abort.ok is False, f"expected ok=False for finish_reason={bad_reason!r}"
+            assert res_abort.stream_aborted is True, f"expected stream_aborted=True for {bad_reason!r}"
+            assert res_abort.stream_done is True
+            assert res_abort.finish_reason == bad_reason
+            gp_abort = compute_goodput_summary([res_abort], wall_s=max(1e-4, res_abort.wall_s), slo=slo)
+            assert gp_abort.slo_passing_requests == 0
+            assert gp_abort.slo_pass_rate == 0.0
+            sc_abort = aggregate_scenario_metrics(spec, [res_abort], wall_s=max(1e-4, res_abort.wall_s), slo=slo)
+            assert sc_abort.completed_requests == 0
+            assert sc_abort.failed_requests == 1
+            assert sc_abort.completion_rate == 0.0
+            assert sc_abort.error_rate == 1.0
+
+        # 3. finish_reason="stop" + NO [DONE] -> ok=False, stream_aborted=True, fails Goodput on OpenAI SSE!
+        payload_box["body"] = _sse_payload("stop", include_done=False)
+        res_no_done = client.chat_completion("hi", max_tokens=4, stream=True)
+        assert res_no_done.ok is False
+        assert res_no_done.stream_aborted is True
+        assert res_no_done.stream_done is False
+        assert res_no_done.finish_reason == "stop"
+        gp_no_done = compute_goodput_summary([res_no_done], wall_s=max(1e-4, res_no_done.wall_s), slo=slo)
+        assert gp_no_done.slo_passing_requests == 0
+        assert gp_no_done.slo_pass_rate == 0.0
     finally:
         srv.shutdown()

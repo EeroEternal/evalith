@@ -261,6 +261,7 @@ def run_cmd(
         "--metrics-url",
         help="Optional Prometheus /metrics URL for rf1 probing and zero-recompilation gate.",
     ),
+    strict_evidence: bool = typer.Option(False, "--strict-evidence"),
     allow_inferred_apc: bool = typer.Option(False, "--allow-inferred-apc"),
 ) -> None:
     """Run fail-stop gates + declarative serving matrix and emit sanitized Receipt v1 + verdict."""
@@ -342,6 +343,7 @@ def run_cmd(
         max_itl_p99_absolute_ms=max_itl_p99_ms,
         min_weighted_tps_gain_pct=min_tps_gain,
         min_slo_pass_rate=min_slo_pass_rate,
+        strict_evidence=strict_evidence,
         require_gates_pass=not skip_gates,
     )
     weights = {s.scenario_id: s.weight for s in spec.scenarios}
@@ -351,6 +353,8 @@ def run_cmd(
         competitor=comp_rec,
         policy=policy,
         scenario_weights=weights,
+        trusted_suite=spec,
+        effective_slo_override=slo_override,
     )
     md = render_markdown_report(receipt, verdict, incumbent=inc_rec, competitor=comp_rec)
     console.print("\n" + md)
@@ -874,6 +878,8 @@ def agent_trace_cmd(
         evalith_version=__version__,
         run_id=run_id,
         suite_id=spec.suite_id,
+        suite_digest=spec.compute_digest(),
+        protocol_version=spec.protocol_version,
         fingerprint=EngineFingerprint(
             engine=engine,
             version=version,
@@ -893,7 +899,11 @@ def agent_trace_cmd(
     comp_rec = load_receipt(competitor) if competitor is not None else None
     policy = RegressionPolicy(require_gates_pass=not skip_gates)
     verdict = evaluate_verdict(
-        receipt, incumbent=inc_rec, competitor=comp_rec, policy=policy
+        receipt,
+        incumbent=inc_rec,
+        competitor=comp_rec,
+        policy=policy,
+        trusted_suite=spec,
     )
     md = render_markdown_report(receipt, verdict, incumbent=inc_rec, competitor=comp_rec)
     console.print("\n" + md)
@@ -909,6 +919,11 @@ def compare_cmd(
     candidate: Path = typer.Argument(..., help="Candidate ReceiptV1 JSON."),
     incumbent: Path | None = typer.Option(None, "--incumbent", help="Incumbent ReceiptV1 JSON."),
     competitor: Path | None = typer.Option(None, "--competitor", help="Competitor ReceiptV1 JSON."),
+    suite: str | None = typer.Option(
+        None,
+        "--suite",
+        help="Authoritative SuiteSpec name or YAML/JSON path for trusted contract validation.",
+    ),
     max_tps_regression: float = typer.Option(3.0, "--max-tps-regression"),
     min_tps_gain: float = typer.Option(1.0, "--min-tps-gain"),
     max_itl_p99_regression: float = typer.Option(25.0, "--max-itl-p99-regression"),
@@ -916,6 +931,7 @@ def compare_cmd(
     max_goodput_regression: float | None = typer.Option(None, "--max-goodput-regression"),
     min_slo_pass_rate: float | None = typer.Option(None, "--min-slo-pass-rate"),
     strict_evidence: bool = typer.Option(False, "--strict-evidence"),
+    require_trusted_suite: bool = typer.Option(False, "--require-trusted-suite"),
     allow_telemetry_anomalies: bool = typer.Option(False, "--allow-telemetry-anomalies"),
     allow_render_fingerprint_mismatch: bool = typer.Option(
         False, "--allow-render-fingerprint-mismatch"
@@ -931,6 +947,12 @@ def compare_cmd(
     cand_rec = load_receipt(candidate)
     inc_rec = load_receipt(incumbent) if incumbent is not None else None
     comp_rec = load_receipt(competitor) if competitor is not None else None
+    trusted_suite_spec = None
+    if suite is not None:
+        trusted_suite_spec = load_suite(suite)
+    elif strict_evidence and cand_rec.suite_id in list_builtin_suites():
+        trusted_suite_spec = load_suite(cand_rec.suite_id)
+
     policy_kwargs: dict[str, object] = {
         "max_tps_regression_pct": max_tps_regression,
         "max_itl_p99_regression_pct": max_itl_p99_regression,
@@ -938,6 +960,7 @@ def compare_cmd(
         "min_weighted_tps_gain_pct": min_tps_gain,
         "min_slo_pass_rate": min_slo_pass_rate,
         "strict_evidence": strict_evidence,
+        "require_trusted_suite": require_trusted_suite,
         "reject_telemetry_anomalies": not allow_telemetry_anomalies,
         "fail_on_render_fingerprint_mismatch": not allow_render_fingerprint_mismatch,
         "allow_legacy_missing_rf1": allow_legacy_missing_rf1,
@@ -947,8 +970,18 @@ def compare_cmd(
     if max_goodput_regression is not None:
         policy_kwargs["max_goodput_regression_pct"] = max_goodput_regression
     policy = RegressionPolicy(**policy_kwargs)
+    weights = (
+        {s.scenario_id: s.weight for s in trusted_suite_spec.scenarios}
+        if trusted_suite_spec is not None
+        else None
+    )
     verdict = evaluate_verdict(
-        cand_rec, incumbent=inc_rec, competitor=comp_rec, policy=policy
+        cand_rec,
+        incumbent=inc_rec,
+        competitor=comp_rec,
+        policy=policy,
+        scenario_weights=weights,
+        trusted_suite=trusted_suite_spec,
     )
     md = render_markdown_report(cand_rec, verdict, incumbent=inc_rec, competitor=comp_rec)
     console.print(md)
@@ -1036,6 +1069,7 @@ def sandbox_run_cmd(
             kv_checksum_ref=None,
             kv_checksum_restored=None,
             metrics_url=None,
+            strict_evidence=False,
             allow_inferred_apc=False,
         )
 
