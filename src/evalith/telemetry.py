@@ -172,9 +172,11 @@ _DEFAULT_PROM_CANDIDATES: dict[str, tuple[str, ...]] = {
         "queued_prefill_tokens",
     ),
     "decode_kv_tokens": (
+        "xengine:scheduled_decode_kv_tokens",
         "xengine:decode_kv_tokens",
         "vllm:decode_kv_tokens",
         "zstep:decode_kv_tokens",
+        "scheduled_decode_kv_tokens",
         "decode_kv_tokens",
     ),
 }
