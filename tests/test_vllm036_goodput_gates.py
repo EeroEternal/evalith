@@ -18,7 +18,13 @@ from typer.testing import CliRunner
 
 from evalith.cli import app
 from evalith.client import ChatCompletionResult, OpenAIEndpointClient, normalize_chunk_itl
-from evalith.compare import evaluate_verdict, load_receipt, render_markdown_report, save_receipt
+from evalith.compare import (
+    check_slo_contract_comparability,
+    evaluate_verdict,
+    load_receipt,
+    render_markdown_report,
+    save_receipt,
+)
 from evalith.gates import (
     check_health_generate_probe,
     check_kv_checksum_parity,
@@ -26,15 +32,19 @@ from evalith.gates import (
 )
 from evalith.runner import (
     CalibratedPromptBuilder,
+    EffectiveConcurrencyStats,
     aggregate_goodput_summaries,
     aggregate_scenario_metrics,
     compute_effective_concurrency,
     compute_goodput_summary,
     probe_render_fingerprint,
     run_suite_scenarios,
+    run_suite_with_gates,
 )
 from evalith.schema import (
     EngineFingerprint,
+    GateCaseSpec,
+    GateConfig,
     GateSuiteResult,
     GoodputSummary,
     ReceiptV1,
@@ -92,9 +102,17 @@ def _mk_scenario(
     tpot: float = 20.0,
     itl_p99: float = 35.0,
     sse_gap_p99: float | None = None,
+    sse_gap_max: float | None = None,
     goodput: GoodputSummary | None = None,
     eff_conc_mean: float | None = None,
+    eff_conc_wall_mean: float | None = None,
+    stream_active_ratio: float | None = None,
     eff_conc_max: int | None = None,
+    prompt_tokens: int | None = None,
+    output_tokens: int | None = None,
+    concurrency: int | None = None,
+    prefix_hit_ratio: float | None = None,
+    scenario_name: str | None = None,
 ) -> ScenarioMetrics:
     return ScenarioMetrics(
         scenario_id=sid,
@@ -115,9 +133,17 @@ def _mk_scenario(
         output_tps=tps,
         wall_s=10.0,
         completion_rate=1.0,
+        prompt_tokens=prompt_tokens,
+        output_tokens=output_tokens,
+        concurrency=concurrency,
+        prefix_hit_ratio=prefix_hit_ratio,
+        scenario_name=scenario_name,
         sse_gap_p99_ms=sse_gap_p99,
+        sse_gap_max_ms=sse_gap_max,
         goodput=goodput,
         effective_concurrency_mean=eff_conc_mean,
+        effective_concurrency_wall_mean=eff_conc_wall_mean,
+        stream_active_ratio=stream_active_ratio,
         effective_concurrency_max=eff_conc_max,
     )
 
@@ -277,7 +303,7 @@ def test_goodput_comparison_regression_and_legacy_receipt_compat() -> None:
     )
     cand_gp_reg = GoodputSummary(
         goodput_qps=1.5,
-        slo_pass_rate=0.75,
+        slo_pass_rate=0.80,
         total_requests=10,
         slo_passing_requests=8,
         ttft_violations=2,
@@ -358,31 +384,92 @@ def test_goodput_comparison_regression_and_legacy_receipt_compat() -> None:
 
 
 def test_effective_concurrency_sweep_line_and_zw810e_trap() -> None:
-    assert compute_effective_concurrency([]) == (None, None)
+    assert compute_effective_concurrency([]) == EffectiveConcurrencyStats(None, None, None, None)
+
+    # Finding #14 canonical fixture: [0,1], [0,1], [10,11]
+    # weighted_area = 2*1 + 1*1 = 3, active_union = 2, wall_span = 11
+    s_canon = compute_effective_concurrency([(0.0, 1.0), (0.0, 1.0), (10.0, 11.0)])
+    assert s_canon.effective_concurrency_active_mean == pytest.approx(1.5)
+    assert s_canon.effective_concurrency_wall_mean == pytest.approx(3.0 / 11.0)
+    assert s_canon.stream_active_ratio == pytest.approx(2.0 / 11.0)
+    assert s_canon.effective_concurrency_max == 2
+    assert s_canon.active_mean == pytest.approx(1.5)
+    assert s_canon.wall_mean == pytest.approx(3.0 / 11.0)
+    assert s_canon.active_ratio == pytest.approx(2.0 / 11.0)
+    assert s_canon.max_concurrency == 2
+
+    # Full overlap: [0,4], [0,4], [0,4] -> active=3, wall=3, ratio=1, max=3
+    s_full = compute_effective_concurrency([(0.0, 4.0), (0.0, 4.0), (0.0, 4.0)])
+    assert s_full.active_mean == pytest.approx(3.0)
+    assert s_full.wall_mean == pytest.approx(3.0)
+    assert s_full.active_ratio == pytest.approx(1.0)
+    assert s_full.effective_concurrency_max == 3
 
     # Fully overlapping 7 streams over [0, 10]
-    mean_full, max_full = compute_effective_concurrency([(0.0, 10.0)] * 7)
-    assert mean_full == 7.0 and max_full == 7
+    s_seven = compute_effective_concurrency([(0.0, 10.0)] * 7)
+    assert s_seven.active_mean == pytest.approx(7.0)
+    assert s_seven.wall_mean == pytest.approx(7.0)
+    assert s_seven.active_ratio == pytest.approx(1.0)
+    assert s_seven.effective_concurrency_max == 7
 
-    # Strictly serial with idle gaps -> active overlap is 1.0, not diluted below 1.0
-    mean_ser, max_ser = compute_effective_concurrency([(0.0, 2.0), (5.0, 7.0), (10.0, 12.0)])
-    assert mean_ser == 1.0 and max_ser == 1
+    # Strictly serial with idle gaps -> active_mean=1.0, wall_mean=0.5, active_ratio=0.5
+    s_ser = compute_effective_concurrency([(0.0, 2.0), (5.0, 7.0), (10.0, 12.0)])
+    assert s_ser.active_mean == pytest.approx(1.0)
+    assert s_ser.wall_mean == pytest.approx(0.5)
+    assert s_ser.active_ratio == pytest.approx(0.5)
+    assert s_ser.effective_concurrency_max == 1
 
-    # Boundary-touching half-open intervals [0, 5) and [5, 10) must NOT double-count at t=5
-    mean_adj, max_adj = compute_effective_concurrency([(0.0, 5.0), (5.0, 10.0)])
-    assert mean_adj == 1.0 and max_adj == 1
+    # Boundary-touching half-open intervals [0, 1) and [1, 2) must NOT double-count at t=1
+    s_adj = compute_effective_concurrency([(0.0, 1.0), (1.0, 2.0)])
+    assert s_adj.active_mean == pytest.approx(1.0)
+    assert s_adj.wall_mean == pytest.approx(1.0)
+    assert s_adj.active_ratio == pytest.approx(1.0)
+    assert s_adj.effective_concurrency_max == 1
 
     # ZW810E #133 trap: same client concurrency c=8, staggered vs aligned decode overlap
     staggered = [(i * 0.7, i * 0.7 + 1.0) for i in range(8)]  # total=8.0s over 5.9s -> ~1.356
     aligned = [(i * 0.02, i * 0.02 + 1.0) for i in range(8)]  # total=8.0s over 1.14s -> ~7.018
-    mean_stag, max_stag = compute_effective_concurrency(staggered)
-    mean_alig, max_alig = compute_effective_concurrency(aligned)
-    assert mean_stag is not None and 1.3 <= mean_stag <= 1.5 and max_stag == 2
-    assert mean_alig is not None and 6.8 <= mean_alig <= 7.2 and max_alig == 8
+    s_stag = compute_effective_concurrency(staggered)
+    s_alig = compute_effective_concurrency(aligned)
+    assert s_stag.active_mean is not None and 1.3 <= s_stag.active_mean <= 1.5
+    assert s_stag.wall_mean is not None and 1.3 <= s_stag.wall_mean <= 1.5
+    assert s_stag.effective_concurrency_max == 2
+    assert s_alig.active_mean is not None and 6.8 <= s_alig.active_mean <= 7.2
+    assert s_alig.wall_mean is not None and 6.8 <= s_alig.wall_mean <= 7.2
+    assert s_alig.effective_concurrency_max == 8
 
-    # Degenerate point intervals (1-token responses)
-    assert compute_effective_concurrency([(1.0, 1.0), (2.0, 2.0)]) == (1.0, 1)
-    assert compute_effective_concurrency([(1.0, 1.0), (1.0, 1.0)]) == (2.0, 2)
+    # Degenerate zero-length point intervals (1-token responses)
+    s_pt1 = compute_effective_concurrency([(5.0, 5.0)])
+    assert s_pt1.active_mean == pytest.approx(1.0)
+    assert s_pt1.wall_mean == pytest.approx(0.0)
+    assert s_pt1.active_ratio == pytest.approx(0.0)
+    assert s_pt1.effective_concurrency_max == 1
+
+    s_pt_disjoint = compute_effective_concurrency([(1.0, 1.0), (2.0, 2.0)])
+    assert s_pt_disjoint.active_mean == pytest.approx(1.0)
+    assert s_pt_disjoint.wall_mean == pytest.approx(0.0)
+    assert s_pt_disjoint.active_ratio == pytest.approx(0.0)
+    assert s_pt_disjoint.effective_concurrency_max == 1
+
+    s_pt_same = compute_effective_concurrency([(1.0, 1.0), (1.0, 1.0)])
+    assert s_pt_same.active_mean == pytest.approx(2.0)
+    assert s_pt_same.wall_mean == pytest.approx(0.0)
+    assert s_pt_same.active_ratio == pytest.approx(0.0)
+    assert s_pt_same.effective_concurrency_max == 2
+
+    # ScenarioMetrics populates both active_mean (+ backward-compat mean), wall_mean, active_ratio
+    spec = ScenarioSpec(scenario_id="dual", title="Dual", input_tokens=64, output_tokens=8, concurrency=2)
+    res_list = [
+        _mk_result(first_token_ts=0.0, last_token_ts=1.0),
+        _mk_result(first_token_ts=0.0, last_token_ts=1.0),
+        _mk_result(first_token_ts=10.0, last_token_ts=11.0),
+    ]
+    m = aggregate_scenario_metrics(spec, res_list, wall_s=11.0)
+    assert m.effective_concurrency_active_mean == pytest.approx(1.5)
+    assert m.effective_concurrency_mean == pytest.approx(1.5)
+    assert m.effective_concurrency_wall_mean == pytest.approx(3.0 / 11.0)
+    assert m.stream_active_ratio == pytest.approx(2.0 / 11.0)
+    assert m.effective_concurrency_max == 2
 
 
 def test_compare_flags_concurrency_overlap_mismatch() -> None:
@@ -596,11 +683,26 @@ def test_render_fingerprint_sync_and_cross_run_enforcement(tmp_path: Path) -> No
     assert v_same.status == VerdictStatus.ACCEPTED
     assert v_same.render_fingerprint_mismatch is False
 
-    # Missing on either side -> NOT treated as mismatch (never fabricated)
+    # Both sides None (legacy-vs-legacy) -> readable and comparable by default
     inc_none = _mk_receipt("v1", [_mk_scenario("s1", tps=200.0)], render_fingerprint=None)
-    v_none = evaluate_verdict(cand_same, incumbent=inc_none)
-    assert v_none.status == VerdictStatus.ACCEPTED
-    assert v_none.render_fingerprint_mismatch is False
+    cand_none = _mk_receipt("v2", [_mk_scenario("s1", tps=220.0)], render_fingerprint=None)
+    v_legacy_both = evaluate_verdict(cand_none, incumbent=inc_none)
+    assert v_legacy_both.status == VerdictStatus.ACCEPTED
+    assert v_legacy_both.render_fingerprint_mismatch is False
+
+    # One-sided missing rf1 -> blocked by default with RENDER_FINGERPRINT_INCOMPLETE
+    v_one_sided = evaluate_verdict(cand_same, incumbent=inc_none)
+    assert v_one_sided.status == VerdictStatus.REJECTED
+    assert any("RENDER_FINGERPRINT_INCOMPLETE" in r for r in v_one_sided.reasons)
+
+    # Explicit allow_legacy_missing_rf1=True opt-out permits one-sided missing rf1 with warning
+    v_opt_out = evaluate_verdict(
+        cand_same,
+        incumbent=inc_none,
+        policy=RegressionPolicy(allow_legacy_missing_rf1=True),
+    )
+    assert v_opt_out.status == VerdictStatus.ACCEPTED
+    assert any("RENDER_FINGERPRINT_INCOMPLETE" in w for w in v_opt_out.warnings)
 
     # Differing non-null render_fingerprint -> fail-stop REJECTED by default
     cand_diff = _mk_receipt("v2", [_mk_scenario("s1", tps=250.0)], render_fingerprint="rf1:other")
@@ -905,3 +1007,768 @@ def test_gate_health_generate_probe() -> None:
     r_down = check_health_generate_probe("http://127.0.0.1:1", timeout_s=1.0)
     assert r_down.passed is False
     assert "HEALTH_GENERATE_FAILED" in r_down.reason
+
+
+# ---------------------------------------------------------------------------
+# 5. Issue #221 Regression Suites: Findings #02, #03, #05, #09, #11, #14
+# ---------------------------------------------------------------------------
+
+
+def test_finding_02_slo_contract_mismatch_blocks_auto_promotion() -> None:
+    """Finding #02: candidate relaxing/dropping SLO or altering workload MUST NEVER auto-promote."""
+    rf1 = "rf1:same-contract"
+    inc_gp = GoodputSummary(
+        goodput_qps=2.0,
+        slo_pass_rate=1.0,
+        total_requests=8,
+        slo_passing_requests=8,
+        slo_spec=SloSpec(ttft_ms=50.0),
+    )
+    cand_gp_relaxed = GoodputSummary(
+        goodput_qps=2.2,
+        slo_pass_rate=1.0,
+        total_requests=8,
+        slo_passing_requests=8,
+        slo_spec=SloSpec(ttft_ms=5000.0),
+    )
+    inc = _mk_receipt(
+        "v1",
+        [_mk_scenario("s1", tps=200.0, goodput=inc_gp, prompt_tokens=1024, output_tokens=256, concurrency=8, prefix_hit_ratio=0.0, scenario_name="Scenario s1")],
+        render_fingerprint=rf1,
+        goodput=inc_gp,
+    )
+    cand_relaxed = _mk_receipt(
+        "v2",
+        [_mk_scenario("s1", tps=220.0, goodput=cand_gp_relaxed, prompt_tokens=1024, output_tokens=256, concurrency=8, prefix_hit_ratio=0.0, scenario_name="Scenario s1")],
+        render_fingerprint=rf1,
+        goodput=cand_gp_relaxed,
+    )
+
+    v_relaxed = evaluate_verdict(
+        cand_relaxed,
+        incumbent=inc,
+        policy=RegressionPolicy(min_slo_pass_rate=0.99),
+    )
+    assert v_relaxed.status == VerdictStatus.REJECTED
+    assert any("SLO_CONTRACT_MISMATCH" in r for r in v_relaxed.reasons)
+    assert any(a.code == "SLO_CONTRACT_MISMATCH" for a in v_relaxed.telemetry_anomalies)
+    # Side-by-side display still renders cleanly in Markdown report
+    md = render_markdown_report(cand_relaxed, v_relaxed, incumbent=inc)
+    assert "SLO_CONTRACT_MISMATCH" in md
+    assert "Scenario s1" in md
+
+    # Dropping an SLO metric (ttft+tpot -> ttft only) also blocks
+    inc_multi = GoodputSummary(
+        goodput_qps=2.0,
+        slo_pass_rate=1.0,
+        total_requests=8,
+        slo_passing_requests=8,
+        slo_spec=SloSpec(ttft_ms=50.0, tpot_ms=25.0),
+    )
+    cand_drop = GoodputSummary(
+        goodput_qps=2.2,
+        slo_pass_rate=1.0,
+        total_requests=8,
+        slo_passing_requests=8,
+        slo_spec=SloSpec(ttft_ms=50.0),
+    )
+    v_drop = evaluate_verdict(
+        _mk_receipt("v2", [_mk_scenario("s1", tps=220.0, goodput=cand_drop)], render_fingerprint=rf1, goodput=cand_drop),
+        incumbent=_mk_receipt("v1", [_mk_scenario("s1", tps=200.0, goodput=inc_multi)], render_fingerprint=rf1, goodput=inc_multi),
+        policy=RegressionPolicy(min_slo_pass_rate=0.99),
+    )
+    assert v_drop.status == VerdictStatus.REJECTED
+    assert any("SLO_CONTRACT_MISMATCH" in r for r in v_drop.reasons)
+
+    # Workload geometry mismatch (prompt_tokens 1024 -> 512, concurrency 8 -> 4) blocks
+    cand_gp_same = GoodputSummary(
+        goodput_qps=2.2,
+        slo_pass_rate=1.0,
+        total_requests=8,
+        slo_passing_requests=8,
+        slo_spec=SloSpec(ttft_ms=50.0),
+    )
+    cand_geom_diff = _mk_receipt(
+        "v2",
+        [_mk_scenario("s1", tps=220.0, goodput=cand_gp_same, prompt_tokens=512, output_tokens=256, concurrency=4, prefix_hit_ratio=0.5, scenario_name="Scenario s1")],
+        render_fingerprint=rf1,
+        goodput=cand_gp_same,
+    )
+    geom_issues = check_slo_contract_comparability(
+        cand_geom_diff.scenarios[0], inc.scenarios[0], cand_geom_diff, inc
+    )
+    assert any("prompt_tokens" in issue for issue in geom_issues)
+    assert any("concurrency" in issue for issue in geom_issues)
+    assert any("prefix_hit_ratio" in issue for issue in geom_issues)
+    v_geom = evaluate_verdict(
+        cand_geom_diff, incumbent=inc, policy=RegressionPolicy(min_slo_pass_rate=0.99)
+    )
+    assert v_geom.status == VerdictStatus.REJECTED
+    assert any("SLO_CONTRACT_MISMATCH" in r for r in v_geom.reasons)
+
+    # Control test: identical 50ms TTFT SLO & workload geometry promotes normally!
+    cand_ctrl = _mk_receipt(
+        "v2",
+        [_mk_scenario("s1", tps=220.0, goodput=cand_gp_same, prompt_tokens=1024, output_tokens=256, concurrency=8, prefix_hit_ratio=0.0, scenario_name="Scenario s1")],
+        render_fingerprint=rf1,
+        goodput=cand_gp_same,
+    )
+    assert check_slo_contract_comparability(cand_ctrl.scenarios[0], inc.scenarios[0], cand_ctrl, inc) == []
+    v_ctrl = evaluate_verdict(
+        cand_ctrl, incumbent=inc, policy=RegressionPolicy(min_slo_pass_rate=0.99)
+    )
+    assert v_ctrl.status == VerdictStatus.ACCEPTED
+    assert not any("SLO_CONTRACT_MISMATCH" in r for r in v_ctrl.reasons)
+
+
+def test_finding_03_missing_zero_contradictory_evidence_and_one_sided_rf1() -> None:
+    """Finding #03: missing, partial, zero-sample, contradictory Goodput, and one-sided rf1."""
+    rf1 = "rf1:evidence-check"
+    slo = SloSpec(ttft_ms=50.0)
+    valid_gp = GoodputSummary(
+        goodput_qps=2.0,
+        slo_pass_rate=1.0,
+        total_requests=8,
+        slo_passing_requests=8,
+        slo_spec=slo,
+    )
+    inc = _mk_receipt(
+        "v1", [_mk_scenario("s1", tps=200.0, goodput=valid_gp)], render_fingerprint=rf1, goodput=valid_gp
+    )
+
+    # 1. Deleted candidate scenario & receipt Goodput under min_slo_pass_rate=0.99 -> REJECTED
+    cand_deleted = _mk_receipt(
+        "v2", [_mk_scenario("s1", tps=220.0, goodput=None)], render_fingerprint=rf1, goodput=None
+    )
+    v_del = evaluate_verdict(
+        cand_deleted, incumbent=inc, policy=RegressionPolicy(min_slo_pass_rate=0.99)
+    )
+    assert v_del.status == VerdictStatus.REJECTED
+    assert any("MISSING_GOODPUT_EVIDENCE" in r for r in v_del.reasons)
+
+    # Also blocked under explicit max_goodput_regression_pct or strict_evidence even when BOTH missing
+    inc_no_gp = _mk_receipt("v1", [_mk_scenario("s1", tps=200.0, goodput=None)], render_fingerprint=rf1)
+    v_explicit_gp = evaluate_verdict(
+        cand_deleted, incumbent=inc_no_gp, policy=RegressionPolicy(max_goodput_regression_pct=3.0)
+    )
+    assert v_explicit_gp.status == VerdictStatus.REJECTED
+    assert any("MISSING_GOODPUT_EVIDENCE" in r for r in v_explicit_gp.reasons)
+
+    v_strict_ev = evaluate_verdict(
+        cand_deleted, incumbent=inc_no_gp, policy=RegressionPolicy(strict_evidence=True)
+    )
+    assert v_strict_ev.status == VerdictStatus.REJECTED
+    assert any("MISSING_GOODPUT_EVIDENCE" in r for r in v_strict_ev.reasons)
+
+    # 2. Partial scenario missing Goodput MUST NOT be masked by receipt-level summary!
+    inc_two = _mk_receipt(
+        "v1",
+        [
+            _mk_scenario("s1", tps=200.0, goodput=valid_gp),
+            _mk_scenario("s2", tps=200.0, goodput=valid_gp),
+        ],
+        render_fingerprint=rf1,
+        goodput=valid_gp,
+    )
+    cand_masked = _mk_receipt(
+        "v2",
+        [
+            _mk_scenario("s1", tps=220.0, goodput=valid_gp),
+            _mk_scenario("s2", tps=220.0, goodput=None),
+        ],
+        render_fingerprint=rf1,
+        goodput=valid_gp,
+    )
+    v_masked = evaluate_verdict(
+        cand_masked, incumbent=inc_two, policy=RegressionPolicy(min_slo_pass_rate=0.99)
+    )
+    assert v_masked.status == VerdictStatus.REJECTED
+    assert any("MISSING_GOODPUT_EVIDENCE" in r and "s2" in r for r in v_masked.reasons)
+
+    # 3. Zero-sample Goodput (total_requests == 0) -> REJECTED with INSUFFICIENT_GOODPUT_SAMPLES
+    zero_gp = GoodputSummary(
+        goodput_qps=0.0,
+        slo_pass_rate=0.0,
+        total_requests=0,
+        slo_passing_requests=0,
+        slo_spec=slo,
+    )
+    cand_zero = _mk_receipt(
+        "v2", [_mk_scenario("s1", tps=220.0, goodput=zero_gp)], render_fingerprint=rf1, goodput=zero_gp
+    )
+    v_zero = evaluate_verdict(cand_zero, incumbent=inc)
+    assert v_zero.status == VerdictStatus.REJECTED
+    assert any("INSUFFICIENT_GOODPUT_SAMPLES" in r for r in v_zero.reasons)
+
+    # 4. Contradictory Goodput counts rejected at construction AND defensively inside compare.py
+    with pytest.raises(ValueError, match="CONTRADICTORY_GOODPUT_COUNTS"):
+        GoodputSummary(goodput_qps=2.0, slo_pass_rate=1.0, total_requests=8, slo_passing_requests=9)
+    with pytest.raises(ValueError, match="CONTRADICTORY_GOODPUT_COUNTS"):
+        GoodputSummary(
+            goodput_qps=2.0, slo_pass_rate=0.5, total_requests=8, slo_passing_requests=4, ttft_violations=9
+        )
+    with pytest.raises(ValueError, match="CONTRADICTORY_GOODPUT_COUNTS"):
+        GoodputSummary(
+            goodput_qps=2.0, slo_pass_rate=0.9, total_requests=10, slo_passing_requests=5, ttft_violations=5
+        )
+    with pytest.raises(ValueError, match="CONTRADICTORY_GOODPUT_COUNTS"):
+        GoodputSummary(
+            goodput_qps=2.0, slo_pass_rate=0.8, total_requests=10, slo_passing_requests=8, ttft_violations=5
+        )
+
+    # Bypass Pydantic construction with model_construct to verify compare.py defensive check
+    bad_gp = GoodputSummary.model_construct(
+        goodput_qps=2.2,
+        slo_pass_rate=1.0,
+        total_requests=8,
+        slo_passing_requests=10,
+        ttft_violations=0,
+        tpot_violations=0,
+        e2el_violations=0,
+        sse_gap_violations=0,
+        slo_spec=slo,
+    )
+    bad_sc = _mk_scenario("s1", tps=220.0).model_copy(update={"goodput": bad_gp})
+    cand_bad_counts = _mk_receipt("v2", [], render_fingerprint=rf1).model_copy(
+        update={"scenarios": [bad_sc], "goodput": bad_gp}
+    )
+    v_contra = evaluate_verdict(cand_bad_counts, incumbent=inc)
+    assert v_contra.status == VerdictStatus.REJECTED
+    assert any("CONTRADICTORY_GOODPUT_COUNTS" in r for r in v_contra.reasons)
+
+    # 5. One-sided missing rf1 (both directions) & require_render_fingerprint
+    inc_no_rf = _mk_receipt("v1", [_mk_scenario("s1", tps=200.0)], render_fingerprint=None)
+    cand_with_rf = _mk_receipt("v2", [_mk_scenario("s1", tps=220.0)], render_fingerprint=rf1)
+    v_miss_inc_rf = evaluate_verdict(cand_with_rf, incumbent=inc_no_rf)
+    assert v_miss_inc_rf.status == VerdictStatus.REJECTED
+    assert any("RENDER_FINGERPRINT_INCOMPLETE" in r for r in v_miss_inc_rf.reasons)
+
+    cand_no_rf = _mk_receipt("v2", [_mk_scenario("s1", tps=220.0)], render_fingerprint=None)
+    inc_with_rf = _mk_receipt("v1", [_mk_scenario("s1", tps=200.0)], render_fingerprint=rf1)
+    v_miss_cand_rf = evaluate_verdict(cand_no_rf, incumbent=inc_with_rf)
+    assert v_miss_cand_rf.status == VerdictStatus.REJECTED
+    assert any("RENDER_FINGERPRINT_INCOMPLETE" in r for r in v_miss_cand_rf.reasons)
+
+    # Both None: allowed by default (legacy), blocked under require_render_fingerprint=True
+    assert evaluate_verdict(cand_no_rf, incumbent=inc_no_rf).status == VerdictStatus.ACCEPTED
+    v_req_rf = evaluate_verdict(
+        cand_no_rf,
+        incumbent=inc_no_rf,
+        policy=RegressionPolicy(require_render_fingerprint=True),
+    )
+    assert v_req_rf.status == VerdictStatus.REJECTED
+    assert any("RENDER_FINGERPRINT_INCOMPLETE" in r for r in v_req_rf.reasons)
+
+
+def test_finding_05_real_xengine_rf1_format_untouched(tmp_path: Path) -> None:
+    """Finding #05: XEngine exact real rf1 string parsed untouched across all 3 endpoints."""
+    exact_rf1 = (
+        "rf1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ":xengine-rs/1.7.7;renderer=qwen4;tokenizer=tokenizers/0.21"
+    )
+    mode = {"source": "health_header"}
+
+    class XEngineRFHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            src = mode["source"]
+            if self.path == "/health":
+                self.send_response(200)
+                if src == "health_header":
+                    self.send_header("x-xengine-render-fingerprint", exact_rf1)
+                self.end_headers()
+                self.wfile.write(b"ok")
+                return
+            if self.path == "/v1/models":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                model_obj = {"id": "qwen4-35b"}
+                if src == "models_json":
+                    model_obj["render_fingerprint"] = exact_rf1
+                self.wfile.write(json.dumps({"object": "list", "data": [model_obj]}).encode())
+                return
+            if self.path == "/metrics":
+                self.send_response(200)
+                self.end_headers()
+                if src == "prometheus":
+                    line = f'xengine:render_fingerprint_info{{fingerprint="{exact_rf1}"}} 1\n'
+                    self.wfile.write(line.encode("utf-8"))
+                else:
+                    self.wfile.write(b"xengine:num_requests_running 0\n")
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), XEngineRFHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        client = OpenAIEndpointClient(f"http://127.0.0.1:{srv.server_address[1]}", "qwen4-35b")
+        for src in ("health_header", "models_json", "prometheus"):
+            mode["source"] = src
+            assert probe_render_fingerprint(client) == exact_rf1
+
+        prom_line = f'xengine:render_fingerprint_info{{fingerprint="{exact_rf1}"}} 1\n'
+        assert extract_render_fingerprint_from_prometheus(prom_line) == exact_rf1
+
+        # Round-trip through save_receipt (privacy scrubber) and load_receipt untouched
+        rec = _mk_receipt("v1.7.7", [_mk_scenario("s1")], render_fingerprint=exact_rf1)
+        out_p = tmp_path / "rf1_receipt.json"
+        save_receipt(rec, out_p)
+        loaded = load_receipt(out_p)
+        assert loaded.render_fingerprint == exact_rf1
+        assert loaded.fingerprint.render_fingerprint == exact_rf1
+    finally:
+        srv.shutdown()
+
+
+def test_finding_09_wired_gates_end_to_end_cli_runner_receipt_verdict(tmp_path: Path) -> None:
+    """Finding #09: zero_runtime_recompilations, kv_checksum_parity, and /health_generate wired E2E."""
+    exact_rf1 = (
+        "rf1:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        ":xengine-rs/1.7.7;renderer=qwen4;tokenizer=tokenizers/0.21"
+    )
+    ref_checksums = {
+        "layer0.k_cache": "sha256:1111aaaa",
+        "layer0.v_cache": "sha256:2222bbbb",
+        "layer1.gdn_conv_state": "sha256:3333cccc",
+    }
+    ref_file = tmp_path / "kv_ref.json"
+    ref_file.write_text(json.dumps(ref_checksums), encoding="utf-8")
+
+    suite_file = tmp_path / "mini_suite.json"
+    suite_spec = SuiteSpec(
+        suite_id="wired_gates_suite",
+        gates=[
+            GateCaseSpec(
+                case_id="greedy_math",
+                kind="greedy_exact",
+                prompt="Compute 37 * 43",
+                expected_substring="1591",
+                max_tokens=32,
+            )
+        ],
+        scenarios=[
+            ScenarioSpec(
+                scenario_id="s1",
+                title="Wired S1",
+                input_tokens=32,
+                output_tokens=4,
+                concurrency=1,
+            )
+        ],
+    )
+    suite_file.write_text(suite_spec.model_dump_json(), encoding="utf-8")
+
+    state: dict[str, object] = {
+        "health_gen_mode": "ok",
+        "metrics_mode": "stable",
+        "metrics_calls": 0,
+        "kv_checksums": dict(ref_checksums),
+    }
+
+    class WiredGateServer(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/health":
+                self.send_response(200)
+                self.send_header("x-xengine-render-fingerprint", exact_rf1)
+                self.end_headers()
+                self.wfile.write(b"ok")
+                return
+            if self.path == "/health_generate":
+                hmode = state["health_gen_mode"]
+                if hmode == "ok":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"ok": True, "status": "healthy"}).encode())
+                elif hmode == "404":
+                    self.send_response(404)
+                    self.end_headers()
+                    self.wfile.write(b"not found")
+                elif hmode == "503":
+                    self.send_response(503)
+                    self.end_headers()
+                    self.wfile.write(b"generation wedged")
+                return
+            if self.path == "/metrics":
+                mmode = state["metrics_mode"]
+                state["metrics_calls"] = int(state["metrics_calls"]) + 1
+                call_n = int(state["metrics_calls"])
+                self.send_response(200)
+                self.end_headers()
+                if mmode == "stable":
+                    self.wfile.write(b"xengine:triton_recompilations_total 3\n")
+                elif mmode == "recompile":
+                    val = 3 if call_n == 1 else 6
+                    self.wfile.write(f"xengine:triton_recompilations_total {val}\n".encode())
+                elif mmode == "reset":
+                    val = 5 if call_n == 1 else 1
+                    self.wfile.write(f"xengine:triton_recompilations_total {val}\n".encode())
+                elif mmode == "missing":
+                    self.wfile.write(b"xengine:unrelated_metric 1\n")
+                return
+            if self.path == "/v1/kv_checksums":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"checksums": state["kv_checksums"]}).encode())
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not req.get("stream", False):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                body = {
+                    "choices": [{"message": {"content": "1591"}}],
+                    "usage": {"prompt_tokens": 32, "completion_tokens": 4},
+                }
+                self.wfile.write(json.dumps(body).encode())
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for i in range(4):
+                if i > 0:
+                    time.sleep(0.01)
+                self.wfile.write(
+                    f"data: {json.dumps({'choices': [{'delta': {'content': f't{i} '}}]})}\n\n".encode()
+                )
+                self.wfile.flush()
+            self.wfile.write(
+                f"data: {json.dumps({'choices': [], 'usage': {'prompt_tokens': 32, 'completion_tokens': 4}})}\n\n".encode()
+            )
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), WiredGateServer)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cli = CliRunner()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        # 1. All 3 wired gates PASS through formal CLI -> ReceiptV1 -> evaluate_verdict
+        r_ok_path = tmp_path / "rec_ok.json"
+        res_ok = cli.invoke(
+            app,
+            [
+                "run",
+                "--endpoint", base,
+                "--model", "qwen4",
+                "--suite", str(suite_file),
+                "--engine", "xengine",
+                "--version", "1.7.7",
+                "--require-zero-recompilations",
+                "--health-generate-probe",
+                "--kv-checksum-ref", str(ref_file),
+                "--metrics-url", f"{base}/metrics",
+                "--save-receipt", str(r_ok_path),
+            ],
+        )
+        assert res_ok.exit_code == 0, res_ok.output
+        rec_ok = load_receipt(r_ok_path)
+        assert rec_ok.render_fingerprint == exact_rf1
+        assert rec_ok.gates.passed is True
+        gate_ids = {c.case_id for c in rec_ok.gates.cases}
+        assert {"greedy_math", "health_generate_probe", "zero_runtime_recompilations", "kv_checksum_parity"} <= gate_ids
+        assert evaluate_verdict(rec_ok).status == VerdictStatus.ACCEPTED
+
+        # 2. Failing zero_runtime_recompilations (counter increases 3 -> 6) -> REJECTED
+        state["metrics_mode"] = "recompile"
+        state["metrics_calls"] = 0
+        r_rec_path = tmp_path / "rec_recompile.json"
+        res_rec = cli.invoke(
+            app,
+            [
+                "run",
+                "--endpoint", base,
+                "--model", "qwen4",
+                "--suite", str(suite_file),
+                "--require-zero-recompilations",
+                "--save-receipt", str(r_rec_path),
+            ],
+        )
+        assert res_rec.exit_code == 1
+        rec_recompile = load_receipt(r_rec_path)
+        assert rec_recompile.gates.passed is False
+        assert "zero_runtime_recompilations" in rec_recompile.gates.failed_case_ids
+        v_rec = evaluate_verdict(rec_recompile)
+        assert v_rec.status == VerdictStatus.REJECTED
+        assert any("RUNTIME_JIT_RECOMPILATION" in r for r in v_rec.reasons)
+
+        # 2b. Counter reset & missing telemetry both fail-stop in runner -> ReceiptV1 -> Verdict
+        client = OpenAIEndpointClient(base, "qwen4")
+        fp = EngineFingerprint(engine="xengine", version="1.7.7", model="qwen4")
+        for bad_mode, expected_code in (("reset", "COUNTER_RESET"), ("missing", "TELEMETRY_UNAVAILABLE")):
+            state["metrics_mode"] = bad_mode
+            state["metrics_calls"] = 0
+            rec_m, aborted = run_suite_with_gates(
+                client,
+                suite_spec,
+                fp,
+                run_id=f"r-{bad_mode}",
+                gate_config=GateConfig(require_zero_recompilations=True),
+                builder=CalibratedPromptBuilder(1.0),
+            )
+            assert aborted is False
+            assert rec_m.gates.passed is False
+            v_m = evaluate_verdict(rec_m)
+            assert v_m.status == VerdictStatus.REJECTED
+            assert any(expected_code in r for r in v_m.reasons)
+
+        # 3. Failing kv_checksum_parity (GDN state corruption) -> REJECTED
+        state["metrics_mode"] = "stable"
+        state["metrics_calls"] = 0
+        state["kv_checksums"] = {**ref_checksums, "layer1.gdn_conv_state": "sha256:corrupted"}
+        r_kv_path = tmp_path / "rec_kv_bad.json"
+        res_kv = cli.invoke(
+            app,
+            [
+                "run",
+                "--endpoint", base,
+                "--model", "qwen4",
+                "--suite", str(suite_file),
+                "--kv-checksum-ref", str(ref_file),
+                "--save-receipt", str(r_kv_path),
+            ],
+        )
+        assert res_kv.exit_code == 1
+        rec_kv = load_receipt(r_kv_path)
+        assert rec_kv.gates.passed is False
+        assert "kv_checksum_parity" in rec_kv.gates.failed_case_ids
+        v_kv = evaluate_verdict(rec_kv)
+        assert v_kv.status == VerdictStatus.REJECTED
+        assert any("KV_CHECKSUM_MISMATCH" in r for r in v_kv.reasons)
+
+        # 4. Failing /health_generate (HTTP 503) -> abort & REJECTED
+        state["kv_checksums"] = dict(ref_checksums)
+        state["health_gen_mode"] = "503"
+        r_h503_path = tmp_path / "rec_h503.json"
+        res_h503 = cli.invoke(
+            app,
+            [
+                "run",
+                "--endpoint", base,
+                "--model", "qwen4",
+                "--suite", str(suite_file),
+                "--health-generate-probe",
+                "--allow-unsupported-health-generate",
+                "--save-receipt", str(r_h503_path),
+            ],
+        )
+        assert res_h503.exit_code == 1
+        rec_h503 = load_receipt(r_h503_path)
+        assert rec_h503.gates.passed is False
+        v_h503 = evaluate_verdict(rec_h503)
+        assert v_h503.status == VerdictStatus.REJECTED
+        assert any("HEALTH_GENERATE_FAILED" in r for r in v_h503.reasons)
+
+        # 5. Legacy engine HTTP 404 on /health_generate: fails when required, tolerated with flag
+        state["health_gen_mode"] = "404"
+        r_h404_req = tmp_path / "rec_h404_req.json"
+        res_h404_req = cli.invoke(
+            app,
+            [
+                "run",
+                "--endpoint", base,
+                "--model", "qwen4",
+                "--suite", str(suite_file),
+                "--health-generate-probe",
+                "--save-receipt", str(r_h404_req),
+            ],
+        )
+        assert res_h404_req.exit_code == 1
+        assert evaluate_verdict(load_receipt(r_h404_req)).status == VerdictStatus.REJECTED
+
+        r_h404_tol = tmp_path / "rec_h404_tol.json"
+        res_h404_tol = cli.invoke(
+            app,
+            [
+                "run",
+                "--endpoint", base,
+                "--model", "qwen4",
+                "--suite", str(suite_file),
+                "--health-generate-probe",
+                "--allow-unsupported-health-generate",
+                "--save-receipt", str(r_h404_tol),
+            ],
+        )
+        assert res_h404_tol.exit_code == 0, res_h404_tol.output
+        rec_h404_tol = load_receipt(r_h404_tol)
+        assert rec_h404_tol.gates.passed is True
+        probe_case = next(c for c in rec_h404_tol.gates.cases if c.case_id == "health_generate_probe")
+        assert probe_case.passed is True
+        assert "HEALTH_GENERATE_UNSUPPORTED" in probe_case.reason
+        assert evaluate_verdict(rec_h404_tol).status == VerdictStatus.ACCEPTED
+    finally:
+        srv.shutdown()
+
+
+def test_finding_11_nebula_golden_timestamped_stream_fixture() -> None:
+    """Finding #11: golden timestamped stream test matching Nebula gateway metrics.rs fixture.
+
+    Mirrors Nebula ``GoodputSloConfig { max_ttft_secs: 1.0, max_tpot_secs: 0.05,
+    max_sse_gap_secs: 0.25 }`` and 100 gaps (98x 20ms + 2x 800ms => p99=800ms, max=800ms),
+    plus single-token, multi-token chunk, non-streaming, failed, and streaming SLO checks.
+    """
+    nebula_slo = SloSpec(
+        ttft_ms=1000.0,
+        tpot_ms=50.0,
+        sse_gap_p99_ms=250.0,
+        sse_gap_max_ms=250.0,
+    )
+
+    # 1. Exact Nebula 100-gap fixture: 98 fast (20ms) + 2 stalls (800ms) -> p99=800ms, max=800ms
+    stalled_gaps = [20.0] * 98 + [800.0, 800.0]
+    r_met = _mk_result(
+        ok=True, ttft_ms=200.0, tpot_ms=20.0, wall_s=2.6, completion_tokens=120,
+        sse_gap_ms=[20.0, 50.0], itl_ms=[20.0, 50.0],
+    )
+    r_miss_ttft = _mk_result(
+        ok=True, ttft_ms=1500.0, tpot_ms=20.0, wall_s=3.1, completion_tokens=80,
+        sse_gap_ms=[20.0, 50.0], itl_ms=[20.0, 50.0],
+    )
+    r_miss_tpot = _mk_result(
+        ok=True, ttft_ms=200.0, tpot_ms=80.0, wall_s=6.6, completion_tokens=80,
+        sse_gap_ms=[20.0, 50.0], itl_ms=[20.0, 50.0],
+    )
+    r_miss_sse = _mk_result(
+        ok=True, ttft_ms=200.0, tpot_ms=20.0, wall_s=3.8, completion_tokens=101,
+        sse_gap_ms=stalled_gaps, itl_ms=stalled_gaps,
+    )
+    r_failed = _mk_result(ok=False, ttft_ms=0.0, tpot_ms=0.0, wall_s=0.1, completion_tokens=0)
+
+    gp_nebula = compute_goodput_summary(
+        [r_met, r_miss_ttft, r_miss_tpot, r_miss_sse, r_failed],
+        wall_s=5.0,
+        slo=nebula_slo,
+    )
+    assert gp_nebula.total_requests == 5
+    assert gp_nebula.slo_passing_requests == 1
+    assert gp_nebula.slo_pass_rate == pytest.approx(0.2)
+    assert gp_nebula.ttft_violations == 1
+    assert gp_nebula.tpot_violations == 1
+    assert gp_nebula.sse_gap_violations == 1
+
+    # Scenario aggregation matches Nebula p99_sse_chunk_gap=0.80s (800ms) & max_sse_chunk_gap=0.80s
+    spec_nebula = ScenarioSpec(
+        scenario_id="nebula_golden",
+        title="Nebula Golden",
+        input_tokens=128,
+        output_tokens=101,
+        slo=nebula_slo,
+    )
+    m_stall = aggregate_scenario_metrics(spec_nebula, [r_miss_sse], wall_s=3.8)
+    assert m_stall.sse_gap_p99_ms == pytest.approx(800.0)
+    assert m_stall.sse_gap_max_ms == pytest.approx(800.0)
+    assert r_miss_sse.sse_gap_max_ms == pytest.approx(800.0)
+
+    # 2. Single-token, multi-token chunk, and non-streaming classifications
+    # Single-token stream: 0 decode gaps -> tpot=0.0, sse_gap_ms=[] -> passes all SLOs
+    r_single_tok = _mk_result(
+        ok=True, ttft_ms=150.0, tpot_ms=0.0, wall_s=0.15, completion_tokens=1,
+        sse_gap_ms=[], itl_ms=[],
+    )
+    assert r_single_tok.sse_gap_max_ms is None
+    assert r_single_tok.e2el_ms == pytest.approx(150.0)
+
+    # Multi-token chunk stream: 4 chunks x 4 tokens = 16 tokens; 80ms SSE gap -> 20ms token ITL
+    multi_sse_gaps = [80.0, 80.0, 80.0]
+    multi_itl = normalize_chunk_itl(multi_sse_gaps, chunk_count=4, completion_tokens=16)
+    assert multi_itl == [20.0, 20.0, 20.0]
+    r_multi_chunk = _mk_result(
+        ok=True, ttft_ms=100.0, tpot_ms=16.0, wall_s=0.34, completion_tokens=16,
+        sse_gap_ms=multi_sse_gaps, itl_ms=multi_itl,
+    )
+    assert r_multi_chunk.sse_gap_max_ms == pytest.approx(80.0)
+
+    # Non-streaming response: no SSE gaps, evaluated on TTFT/TPOT/E2EL
+    r_non_stream = _mk_result(
+        ok=True, ttft_ms=400.0, tpot_ms=25.0, wall_s=0.40, completion_tokens=16,
+        sse_gap_ms=[], itl_ms=[],
+    )
+
+    gp_modes = compute_goodput_summary(
+        [r_single_tok, r_multi_chunk, r_non_stream, r_failed],
+        wall_s=2.0,
+        slo=nebula_slo,
+    )
+    assert gp_modes.total_requests == 4
+    assert gp_modes.slo_passing_requests == 3
+    assert gp_modes.slo_pass_rate == pytest.approx(0.75)
+    assert gp_modes.ttft_violations == 0
+    assert gp_modes.tpot_violations == 0
+    assert gp_modes.sse_gap_violations == 0
+
+    # Max-only SSE gap spike (single 300ms stall among 200 fast 10ms frames):
+    # P99 is still 10ms, while max_sse_gap is 300ms > 250ms -> caught by sse_gap_max_ms!
+    spike_gaps = [10.0] * 199 + [300.0]
+    r_spike = _mk_result(
+        ok=True, ttft_ms=100.0, tpot_ms=11.5, wall_s=2.4, completion_tokens=201,
+        sse_gap_ms=spike_gaps, itl_ms=spike_gaps,
+    )
+    gp_p99_only = compute_goodput_summary([r_spike], wall_s=2.4, slo=SloSpec(sse_gap_p99_ms=250.0))
+    assert gp_p99_only.slo_passing_requests == 1
+    gp_max_cap = compute_goodput_summary([r_spike], wall_s=2.4, slo=SloSpec(sse_gap_max_ms=250.0))
+    assert gp_max_cap.slo_passing_requests == 0
+    assert gp_max_cap.sse_gap_violations == 1
+
+
+def test_finding_14_dual_concurrency_overlap_warn_vs_reject() -> None:
+    """Finding #14: verify wall_mean divergence under both warn-only and strict reject modes."""
+    # Same active_mean=1.5, but incumbent had huge idle gaps (wall_mean=0.27) vs candidate (wall_mean=1.5)
+    inc = _mk_receipt(
+        "inc",
+        [
+            _mk_scenario(
+                "c8",
+                tps=200.0,
+                tpot=15.0,
+                eff_conc_mean=1.5,
+                eff_conc_wall_mean=3.0 / 11.0,
+                stream_active_ratio=2.0 / 11.0,
+                eff_conc_max=2,
+            )
+        ],
+    )
+    cand = _mk_receipt(
+        "cand",
+        [
+            _mk_scenario(
+                "c8",
+                tps=220.0,
+                tpot=15.0,
+                eff_conc_mean=1.5,
+                eff_conc_wall_mean=1.5,
+                stream_active_ratio=1.0,
+                eff_conc_max=2,
+            )
+        ],
+    )
+
+    # reject_concurrency_overlap_mismatch=False (default): ACCEPTED with warning & anomaly
+    v_warn = evaluate_verdict(
+        cand, incumbent=inc, policy=RegressionPolicy(reject_concurrency_overlap_mismatch=False)
+    )
+    assert v_warn.status == VerdictStatus.ACCEPTED
+    assert v_warn.deltas[0].concurrency_overlap_mismatch is True
+    assert v_warn.deltas[0].candidate_effective_concurrency_wall_mean == pytest.approx(1.5)
+    assert v_warn.deltas[0].incumbent_effective_concurrency_wall_mean == pytest.approx(3.0 / 11.0)
+    assert any("CONCURRENCY_OVERLAP_MISMATCH" in w for w in v_warn.warnings)
+
+    # reject_concurrency_overlap_mismatch=True (strict mode): REJECTED
+    v_strict = evaluate_verdict(
+        cand, incumbent=inc, policy=RegressionPolicy(reject_concurrency_overlap_mismatch=True)
+    )
+    assert v_strict.status == VerdictStatus.REJECTED
+    assert any("CONCURRENCY_OVERLAP_MISMATCH" in r for r in v_strict.reasons)

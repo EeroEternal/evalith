@@ -11,6 +11,7 @@ from evalith.schema import (
     DeployProfileSpec,
     EngineFingerprint,
     GateCaseResult,
+    GateConfig,
     GateSuiteResult,
     GoodputSummary,
     LogprobDriftResult,
@@ -23,6 +24,7 @@ from evalith.schema import (
     SuiteSpec,
     TelemetryAnomaly,
     VerdictStatus,
+    validate_goodput_summary,
 )
 
 __version__ = EVALITH_VERSION
@@ -41,6 +43,7 @@ from evalith.analyze import (
     render_analysis_markdown,
 )
 from evalith.compare import (
+    check_slo_contract_comparability,
     detect_receipt_baseline_drift,
     detect_systematic_baseline_drift,
     detect_telemetry_anomalies,
@@ -91,10 +94,12 @@ from evalith.logprob_probe import (
     is_control_plane_only_change,
 )
 from evalith.runner import (
+    EffectiveConcurrencyStats,
     aggregate_goodput_summaries,
     compute_effective_concurrency,
     compute_goodput_summary,
     probe_render_fingerprint,
+    run_suite_with_gates,
 )
 from evalith.telemetry import (
     CompositeTelemetryAdapter,
@@ -126,6 +131,7 @@ __all__ = [
     "CounterDelta",
     "DecodeStallAlert",
     "DeployProfileSpec",
+    "EffectiveConcurrencyStats",
     "EnduranceBudgets",
     "EnduranceCertificationReceiptV1",
     "EnduranceComparisonPolicy",
@@ -136,6 +142,7 @@ __all__ = [
     "EvictionAttribution",
     "FunnelResultV1",
     "GateCaseResult",
+    "GateConfig",
     "GateSuiteResult",
     "GoodputSummary",
     "GDriveArchiveSync",
@@ -170,6 +177,7 @@ __all__ = [
     "check_endurance_headroom",
     "check_health_generate_probe",
     "check_kv_checksum_parity",
+    "check_slo_contract_comparability",
     "check_zero_runtime_recompilations",
     "compare_clean_start_vs_preloaded",
     "compare_endurance_runs",
@@ -199,7 +207,9 @@ __all__ = [
     "run_agent_trace_suite",
     "run_endurance_benchmark",
     "run_multi_fidelity_funnel",
+    "run_suite_with_gates",
     "save_endurance_report",
     "synthesize_agent_trace",
+    "validate_goodput_summary",
     "verify_endurance_certification_receipt",
 ]

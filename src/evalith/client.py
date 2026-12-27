@@ -85,7 +85,18 @@ def _extract_rf_from_json(payload: object, *, model: str = "") -> str | None:
 
 @dataclass(frozen=True)
 class ChatCompletionResult:
-    """Measured timings, token usage, and extracted text for one chat completion call."""
+    """Measured timings, token usage, and extracted text for one chat completion call.
+
+    Latency field definitions (aligned with Nebula):
+    - ``ttft_ms``: Time To First Token (ms), from request send to first non-empty SSE frame
+      (or response completion for non-streaming / failed calls).
+    - ``tpot_ms``: Time Per Output Token (ms), decode span divided by ``max(output_tokens - 1, 1)``
+      when ``completion_tokens > 1``, else ``0.0`` (single-token responses have 0 decode steps).
+    - ``itl_ms``: Normalized per-token Inter-Token Latency (ms) per decode step.
+    - ``sse_gap_ms``: Raw wall-clock inter-frame gaps (ms) between consecutive non-empty SSE chunks.
+    - ``e2el_ms``: End-to-End Request Latency (ms), ``wall_s * 1000.0``.
+    - ``sse_gap_max_ms``: Per-request max SSE inter-frame gap (ms), or ``None`` when no gaps exist.
+    """
 
     ok: bool
     status_code: int
@@ -114,6 +125,10 @@ class ChatCompletionResult:
     @property
     def e2el_ms(self) -> float:
         return self.wall_s * 1000.0
+
+    @property
+    def sse_gap_max_ms(self) -> float | None:
+        return max(self.sse_gap_ms) if self.sse_gap_ms else None
 
     @property
     def combined_text(self) -> str:
@@ -171,7 +186,11 @@ class OpenAIEndpointClient:
                 with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                     if not (200 <= resp.status < 300):
                         continue
-                    for header_key in ("X-Render-Fingerprint", "X-Engine-Render-Fingerprint"):
+                    for header_key in (
+                        "X-XEngine-Render-Fingerprint",
+                        "X-Render-Fingerprint",
+                        "X-Engine-Render-Fingerprint",
+                    ):
                         hdr = resp.headers.get(header_key)
                         if isinstance(hdr, str) and hdr.strip():
                             return hdr.strip()

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import random
 import subprocess
+from collections.abc import Sequence
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -143,6 +143,11 @@ def _median_metrics_across_passes(passes: list[list[ScenarioMetrics]]) -> list[S
                 output_tps=round(percentile([x.output_tps for x in items], 50.0), 1),
                 wall_s=round(percentile([x.wall_s for x in items], 50.0), 2),
                 completion_rate=round(percentile([x.completion_rate for x in items], 50.0), 4),
+                prompt_tokens=base.prompt_tokens,
+                output_tokens=base.output_tokens,
+                concurrency=base.concurrency,
+                prefix_hit_ratio=base.prefix_hit_ratio,
+                scenario_name=base.scenario_name,
             )
         )
     return merged

@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Literal
 
 from evalith.client import OpenAIEndpointClient
@@ -479,6 +480,80 @@ def check_kv_checksum_parity(
     )
 
 
+def _extract_checksum_map(raw: object) -> dict[str, str] | None:
+    if not isinstance(raw, dict):
+        return None
+    if isinstance(raw.get("checksums"), dict):
+        raw = raw["checksums"]
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in raw.items()):
+        return None
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+def load_kv_checksums_from_file(path: Path) -> tuple[dict[str, str], dict[str, str] | None]:
+    """Load KV/GDN reference checksums (and optional paired restored checksums) from JSON."""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("KV checksum JSON must be a JSON object")
+    if isinstance(payload.get("reference"), dict):
+        ref_map = _extract_checksum_map(payload["reference"])
+        if ref_map is None:
+            raise ValueError("KV checksum 'reference' section must map string keys to string hashes")
+        rest_raw = payload.get("restored")
+        rest_map: dict[str, str] | None = None
+        if rest_raw is not None:
+            rest_map = _extract_checksum_map(rest_raw)
+            if rest_map is None:
+                raise ValueError(
+                    "KV checksum 'restored' section must map string keys to string hashes"
+                )
+        return ref_map, rest_map
+    ref_map = _extract_checksum_map(payload)
+    if ref_map is None:
+        raise ValueError("KV checksum JSON must map string state keys to string hashes")
+    return ref_map, None
+
+
+def fetch_kv_checksums_from_endpoint(
+    endpoint: str | OpenAIEndpointClient,
+    *,
+    api_key: str | None = None,
+    path: str = "/v1/kv_checksums",
+    timeout_s: float = 15.0,
+) -> tuple[dict[str, str] | None, str | None]:
+    """Fetch restored KV/GDN state checksums from an engine HTTP endpoint."""
+    if isinstance(endpoint, OpenAIEndpointClient):
+        base_url = endpoint.base_url.rstrip("/")
+        token = api_key if api_key is not None else endpoint.api_key
+    else:
+        base_url = str(endpoint).rstrip("/")
+        token = api_key
+
+    norm_path = path if path.startswith("/") else f"/{path}"
+    url = f"{base_url}{norm_path}"
+    headers: dict[str, str] = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status = getattr(resp, "status", 200)
+            body = resp.read().decode("utf-8", errors="ignore").strip()
+            if not (200 <= status < 300):
+                return None, f"KV_CHECKSUM_FETCH_FAILED: HTTP {status}"
+            parsed = json.loads(body) if body else None
+    except urllib.error.HTTPError as exc:
+        detail = sanitize_text(exc.read().decode("utf-8", errors="ignore")[:200])
+        return None, f"KV_CHECKSUM_FETCH_FAILED: HTTP {exc.code}: {detail}".rstrip(": ")
+    except Exception as exc:
+        return None, f"KV_CHECKSUM_FETCH_FAILED: {type(exc).__name__}: {sanitize_text(str(exc))}"
+
+    checksums = _extract_checksum_map(parsed)
+    if checksums is None:
+        return None, "KV_CHECKSUM_FETCH_FAILED: response did not contain a string-to-string checksum map"
+    return checksums, None
+
+
 def check_health_generate_probe(
     endpoint: str | OpenAIEndpointClient,
     *,
@@ -486,8 +561,18 @@ def check_health_generate_probe(
     timeout_s: float = 15.0,
     path: str = "/health_generate",
     case_id: str = "health_generate_probe",
+    allow_unsupported: bool = False,
 ) -> GateCaseResult:
-    """Optional pure-HTTP probe checking /health_generate for live generation liveness."""
+    """Pure-HTTP probe checking /health_generate for live generation liveness.
+
+    Distinguishes HTTP 404/405 (unsupported endpoint on legacy engines) from live
+    unhealthy/5xx/network failures:
+    - When ``allow_unsupported=True``, HTTP 404 (or 405 on both GET and POST) yields
+      ``passed=True`` with ``HEALTH_GENERATE_UNSUPPORTED`` in ``reason``; 5xx,
+      unhealthy JSON payloads, and connection failures still fail-stop.
+    - When ``allow_unsupported=False`` (default / strict required mode), HTTP 404/405
+      also fails with ``HEALTH_GENERATE_FAILED``.
+    """
     if isinstance(endpoint, OpenAIEndpointClient):
         base_url = endpoint.base_url.rstrip("/")
         token = api_key if api_key is not None else endpoint.api_key
@@ -526,6 +611,15 @@ def check_health_generate_probe(
     except urllib.error.HTTPError as exc:
         elapsed_s = round(time.perf_counter() - t0, 3)
         detail = sanitize_text(exc.read().decode("utf-8", errors="ignore")[:200])
+        if exc.code in (404, 405) and allow_unsupported:
+            return GateCaseResult(
+                case_id=case_id,
+                kind="health_generate_probe",
+                passed=True,
+                elapsed_s=elapsed_s,
+                reason=f"HEALTH_GENERATE_UNSUPPORTED: HTTP {exc.code} (tolerated on legacy engine)",
+                sample_excerpt="unsupported",
+            )
         return GateCaseResult(
             case_id=case_id,
             kind="health_generate_probe",

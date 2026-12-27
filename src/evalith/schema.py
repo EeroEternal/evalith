@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Literal
@@ -75,18 +76,93 @@ class GateSuiteResult(BaseModel):
 
 
 class SloSpec(BaseModel):
-    """Optional request-level joint SLO thresholds for Goodput evaluation."""
+    """Optional request-level joint SLO thresholds for Goodput evaluation.
+
+    Metric semantics (aligned with Nebula service-side Goodput):
+    - ``ttft_ms``: Time To First Token (ms), request send to first non-empty SSE frame.
+    - ``tpot_ms``: Time Per Output Token (ms), decode span / max(output_tokens - 1, 1).
+    - ``e2el_ms``: End-to-End Request Latency (ms), total request wall_s * 1000.
+    - ``sse_gap_p99_ms``: Per-request P99 inter-frame SSE chunk gap (ms).
+    - ``sse_gap_max_ms``: Per-request max inter-frame SSE chunk gap (ms; aligns with
+      Nebula ``max_sse_chunk_gap`` / ``NEBULA_GOODPUT_SSE_GAP_SLO_MS``).
+    """
 
     ttft_ms: float | None = Field(default=None, gt=0.0)
     tpot_ms: float | None = Field(default=None, gt=0.0)
     e2el_ms: float | None = Field(default=None, gt=0.0)
     sse_gap_p99_ms: float | None = Field(default=None, gt=0.0)
+    sse_gap_max_ms: float | None = Field(default=None, gt=0.0)
 
     def is_configured(self) -> bool:
         return any(
             v is not None
-            for v in (self.ttft_ms, self.tpot_ms, self.e2el_ms, self.sse_gap_p99_ms)
+            for v in (
+                self.ttft_ms,
+                self.tpot_ms,
+                self.e2el_ms,
+                self.sse_gap_p99_ms,
+                self.sse_gap_max_ms,
+            )
         )
+
+
+def validate_goodput_summary(gp: GoodputSummary) -> list[str]:
+    """Validate internal arithmetic consistency of a GoodputSummary.
+
+    Returns a list of violation descriptions; an empty list means consistent.
+    Called both on Pydantic construction and defensively inside compare.py
+    (guarding against model_construct or mutated objects).
+    """
+    issues: list[str] = []
+    if gp.total_requests < 0:
+        issues.append(f"total_requests={gp.total_requests} < 0")
+    if gp.slo_passing_requests < 0:
+        issues.append(f"slo_passing_requests={gp.slo_passing_requests} < 0")
+    if gp.slo_passing_requests > gp.total_requests:
+        issues.append(
+            f"slo_passing_requests={gp.slo_passing_requests} > total_requests={gp.total_requests}"
+        )
+    if not math.isfinite(gp.goodput_qps) or gp.goodput_qps < 0.0:
+        issues.append(f"goodput_qps={gp.goodput_qps!r} must be finite and >= 0")
+    if not math.isfinite(gp.slo_pass_rate) or not (0.0 <= gp.slo_pass_rate <= 1.0):
+        issues.append(f"slo_pass_rate={gp.slo_pass_rate!r} must be finite and in [0, 1]")
+
+    viol_fields = (
+        ("ttft_violations", gp.ttft_violations),
+        ("tpot_violations", gp.tpot_violations),
+        ("e2el_violations", gp.e2el_violations),
+        ("sse_gap_violations", gp.sse_gap_violations),
+    )
+    max_viol = 0
+    for name, count in viol_fields:
+        if count < 0:
+            issues.append(f"{name}={count} < 0")
+        elif count > gp.total_requests:
+            issues.append(f"{name}={count} > total_requests={gp.total_requests}")
+        if count > max_viol:
+            max_viol = count
+
+    if gp.total_requests >= 0 and gp.slo_passing_requests >= 0:
+        if gp.slo_passing_requests + max_viol > gp.total_requests:
+            issues.append(
+                f"slo_passing_requests ({gp.slo_passing_requests}) + max_violation ({max_viol}) "
+                f"> total_requests ({gp.total_requests})"
+            )
+
+    if gp.total_requests == 0:
+        if gp.slo_pass_rate != 0.0:
+            issues.append(f"slo_pass_rate={gp.slo_pass_rate} must be 0.0 when total_requests=0")
+        if gp.goodput_qps != 0.0:
+            issues.append(f"goodput_qps={gp.goodput_qps} must be 0.0 when total_requests=0")
+    elif gp.total_requests > 0 and math.isfinite(gp.slo_pass_rate):
+        expected_rate = gp.slo_passing_requests / float(gp.total_requests)
+        if abs(gp.slo_pass_rate - expected_rate) > 1e-3:
+            issues.append(
+                f"slo_pass_rate={gp.slo_pass_rate:.4f} inconsistent with "
+                f"slo_passing_requests/total_requests={expected_rate:.4f} "
+                f"({gp.slo_passing_requests}/{gp.total_requests})"
+            )
+    return issues
 
 
 class GoodputSummary(BaseModel):
@@ -101,6 +177,27 @@ class GoodputSummary(BaseModel):
     e2el_violations: int = Field(default=0, ge=0)
     sse_gap_violations: int = Field(default=0, ge=0)
     slo_spec: SloSpec | None = None
+
+    @model_validator(mode="after")
+    def _validate_counts(self) -> GoodputSummary:
+        issues = validate_goodput_summary(self)
+        if issues:
+            raise ValueError(f"CONTRADICTORY_GOODPUT_COUNTS: {'; '.join(issues)}")
+        return self
+
+
+class GateConfig(BaseModel):
+    """Runtime / operational gate toggles wired into formal suite execution."""
+
+    require_zero_recompilations: bool = False
+    require_recompilation_telemetry: bool = True
+    health_generate_probe: bool = False
+    allow_unsupported_health_generate: bool = False
+    health_generate_path: str = "/health_generate"
+    kv_checksum_ref: str | None = None
+    kv_checksum_restored: str | None = None
+    kv_checksum_endpoint_path: str = "/v1/kv_checksums"
+    metrics_url: str | None = None
 
 
 class ScenarioSpec(BaseModel):
@@ -199,6 +296,7 @@ class SuiteSpec(BaseModel):
     suite_id: str = Field(min_length=1)
     description: str = ""
     gates: list[GateCaseSpec] = Field(default_factory=list)
+    gate_config: GateConfig | None = None
     scenarios: list[ScenarioSpec] = Field(default_factory=list)
     slo: SloSpec | None = None
     agent_trace: AgentTraceSloSpec | None = None
@@ -206,7 +304,23 @@ class SuiteSpec(BaseModel):
 
 
 class ScenarioMetrics(BaseModel):
-    """Measured latency, throughput, and cache-hit metrics for one scenario."""
+    """Measured latency, throughput, cache-hit, Goodput, and concurrency metrics for one scenario.
+
+    SSE gap / ITL / TPOT / E2EL semantics (aligned with Nebula):
+    - ``ttft_*_ms``: Time To First Token (ms).
+    - ``tpot_*_ms``: Time Per Output Token (ms), decode span / max(output_tokens - 1, 1).
+    - ``itl_p99_ms``: P99 normalized per-token Inter-Token Latency (ms).
+    - ``e2el_*_ms``: End-to-End Request Latency (ms), request wall_s * 1000.
+    - ``sse_gap_p50_ms`` / ``sse_gap_p99_ms``: P50 / P99 raw inter-frame SSE chunk gap (ms;
+      aligns with Nebula ``p99_sse_chunk_gap``).
+    - ``sse_gap_max_ms``: Max raw inter-frame SSE chunk gap (ms; aligns with Nebula
+      ``max_sse_chunk_gap``).
+    - ``effective_concurrency_active_mean`` (and legacy alias ``effective_concurrency_mean``):
+      Time-weighted active stream concurrency divided by active union span.
+    - ``effective_concurrency_wall_mean``: Time-weighted active stream concurrency divided by
+      wall span ``max(last_token_ts) - min(first_token_ts)``.
+    - ``stream_active_ratio``: ``active_union_span / wall_span`` in ``[0.0, 1.0]``.
+    """
 
     scenario_id: str
     title: str
@@ -226,13 +340,38 @@ class ScenarioMetrics(BaseModel):
     output_tps: float
     wall_s: float
     completion_rate: float
+    prompt_tokens: int | None = None
+    output_tokens: int | None = None
+    concurrency: int | None = None
+    prefix_hit_ratio: float | None = None
+    scenario_name: str | None = None
     e2el_mean_ms: float | None = None
     e2el_p99_ms: float | None = None
     sse_gap_p50_ms: float | None = None
     sse_gap_p99_ms: float | None = None
+    sse_gap_max_ms: float | None = None
     goodput: GoodputSummary | None = None
     effective_concurrency_mean: float | None = None
+    effective_concurrency_active_mean: float | None = None
+    effective_concurrency_wall_mean: float | None = None
+    stream_active_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     effective_concurrency_max: int | None = None
+
+    @model_validator(mode="after")
+    def _sync_effective_concurrency_mean(self) -> ScenarioMetrics:
+        legacy = self.effective_concurrency_mean
+        active = self.effective_concurrency_active_mean
+        if legacy is not None and active is not None:
+            if not math.isclose(legacy, active, rel_tol=1e-6, abs_tol=1e-6):
+                raise ValueError(
+                    f"Conflicting effective_concurrency_mean ({legacy}) vs "
+                    f"effective_concurrency_active_mean ({active})"
+                )
+        elif active is not None:
+            self.effective_concurrency_mean = active
+        elif legacy is not None:
+            self.effective_concurrency_active_mean = legacy
+        return self
 
 
 class ColdJitFinding(BaseModel):
@@ -246,7 +385,7 @@ class ColdJitFinding(BaseModel):
 
 
 class TelemetryAnomaly(BaseModel):
-    """Detected streaming telemetry defect (e.g., missed reasoning delta or buffered SSE)."""
+    """Detected streaming telemetry defect or comparability violation."""
 
     scenario_id: str
     code: Literal[
@@ -254,6 +393,7 @@ class TelemetryAnomaly(BaseModel):
         "TTFT_DOMINATES_WALL",
         "ZERO_OUTPUT_TOKENS",
         "CONCURRENCY_OVERLAP_MISMATCH",
+        "SLO_CONTRACT_MISMATCH",
     ]
     message: str
     source: Literal["candidate", "incumbent", "competitor", "comparison"] = "candidate"
@@ -402,7 +542,7 @@ class RegressionPolicy(BaseModel):
         ge=0.0,
         description="Minimum weighted TPS gain (%) to earn ACCEPTED over incumbent.",
     )
-    max_goodput_regression_pct: float = Field(
+    max_goodput_regression_pct: float | None = Field(
         default=3.0,
         ge=0.0,
         description="Maximum allowed Agent-Trace or request-level Goodput drop (%) before REJECTED.",
@@ -412,6 +552,13 @@ class RegressionPolicy(BaseModel):
         ge=0.0,
         le=1.0,
         description="Optional minimum request-level joint SLO pass rate (0..1).",
+    )
+    strict_evidence: bool = Field(
+        default=False,
+        description=(
+            "Require complete Goodput and render_fingerprint evidence on both candidate and "
+            "incumbent; reject missing, zero-sample, or incomplete evidence."
+        ),
     )
     max_lost_kv_reuse_regression_pct: float = Field(
         default=5.0,
@@ -432,7 +579,24 @@ class RegressionPolicy(BaseModel):
     )
     fail_on_render_fingerprint_mismatch: bool = Field(
         default=True,
-        description="Fail-stop (REJECTED) when candidate and incumbent have differing non-null render_fingerprint values.",
+        description=(
+            "Fail-stop (REJECTED) when candidate and incumbent have differing render_fingerprint "
+            "values or one-sided missing render_fingerprint (unless allow_legacy_missing_rf1=True)."
+        ),
+    )
+    allow_legacy_missing_rf1: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-out allowing one-sided missing render_fingerprint when "
+            "fail_on_render_fingerprint_mismatch=True."
+        ),
+    )
+    require_render_fingerprint: bool = Field(
+        default=False,
+        description=(
+            "Require non-null render_fingerprint on both candidate and incumbent "
+            "(blocks even when both sides are None)."
+        ),
     )
 
 
@@ -445,18 +609,26 @@ class ScenarioDelta(BaseModel):
     candidate_tpot_ms: float
     candidate_itl_p99_ms: float = 0.0
     candidate_sse_gap_p99_ms: float | None = None
+    candidate_sse_gap_max_ms: float | None = None
     candidate_tps: float
     candidate_goodput_qps: float | None = None
     candidate_slo_pass_rate: float | None = None
     candidate_effective_concurrency_mean: float | None = None
+    candidate_effective_concurrency_active_mean: float | None = None
+    candidate_effective_concurrency_wall_mean: float | None = None
+    candidate_stream_active_ratio: float | None = None
     incumbent_ttft_ms: float | None = None
     incumbent_tpot_ms: float | None = None
     incumbent_itl_p99_ms: float | None = None
     incumbent_sse_gap_p99_ms: float | None = None
+    incumbent_sse_gap_max_ms: float | None = None
     incumbent_tps: float | None = None
     incumbent_goodput_qps: float | None = None
     incumbent_slo_pass_rate: float | None = None
     incumbent_effective_concurrency_mean: float | None = None
+    incumbent_effective_concurrency_active_mean: float | None = None
+    incumbent_effective_concurrency_wall_mean: float | None = None
+    incumbent_stream_active_ratio: float | None = None
     vs_incumbent_ttft_pct: float | None = None
     vs_incumbent_tpot_pct: float | None = None
     vs_incumbent_itl_p99_pct: float | None = None
