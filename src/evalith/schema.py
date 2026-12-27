@@ -25,6 +25,10 @@ class EngineFingerprint(BaseModel):
     model: str = Field(min_length=1, description="Served model ID.")
     hardware: str = Field(default="unknown", description="Accelerator family, e.g. ppu-zw810e.")
     tp_size: int = Field(default=1, ge=1)
+    render_fingerprint: str | None = Field(
+        default=None,
+        description="Engine render_fingerprint (e.g. rf1:...); None when unavailable.",
+    )
     extra_flags: dict[str, str | int | float | bool] = Field(default_factory=dict)
 
 
@@ -70,6 +74,35 @@ class GateSuiteResult(BaseModel):
     failed_case_ids: list[str] = Field(default_factory=list)
 
 
+class SloSpec(BaseModel):
+    """Optional request-level joint SLO thresholds for Goodput evaluation."""
+
+    ttft_ms: float | None = Field(default=None, gt=0.0)
+    tpot_ms: float | None = Field(default=None, gt=0.0)
+    e2el_ms: float | None = Field(default=None, gt=0.0)
+    sse_gap_p99_ms: float | None = Field(default=None, gt=0.0)
+
+    def is_configured(self) -> bool:
+        return any(
+            v is not None
+            for v in (self.ttft_ms, self.tpot_ms, self.e2el_ms, self.sse_gap_p99_ms)
+        )
+
+
+class GoodputSummary(BaseModel):
+    """Request-level joint SLO Goodput summary (requests satisfying all SLOs / wall_s)."""
+
+    goodput_qps: float = Field(ge=0.0)
+    slo_pass_rate: float = Field(ge=0.0, le=1.0)
+    total_requests: int = Field(ge=0)
+    slo_passing_requests: int = Field(ge=0)
+    ttft_violations: int = Field(default=0, ge=0)
+    tpot_violations: int = Field(default=0, ge=0)
+    e2el_violations: int = Field(default=0, ge=0)
+    sse_gap_violations: int = Field(default=0, ge=0)
+    slo_spec: SloSpec | None = None
+
+
 class ScenarioSpec(BaseModel):
     """Declarative serving benchmark scenario (concurrency sweep or RPS sweep)."""
 
@@ -87,6 +120,7 @@ class ScenarioSpec(BaseModel):
         description="Run a second warm pass if true to detect cold Triton/graph JIT jitter.",
     )
     ignore_eos: bool = True
+    slo: SloSpec | None = None
 
     @model_validator(mode="after")
     def _resolve_num_requests(self) -> ScenarioSpec:
@@ -166,6 +200,7 @@ class SuiteSpec(BaseModel):
     description: str = ""
     gates: list[GateCaseSpec] = Field(default_factory=list)
     scenarios: list[ScenarioSpec] = Field(default_factory=list)
+    slo: SloSpec | None = None
     agent_trace: AgentTraceSloSpec | None = None
     cold_jit_ratio_threshold: float = Field(default=1.25, gt=1.0)
 
@@ -191,6 +226,13 @@ class ScenarioMetrics(BaseModel):
     output_tps: float
     wall_s: float
     completion_rate: float
+    e2el_mean_ms: float | None = None
+    e2el_p99_ms: float | None = None
+    sse_gap_p50_ms: float | None = None
+    sse_gap_p99_ms: float | None = None
+    goodput: GoodputSummary | None = None
+    effective_concurrency_mean: float | None = None
+    effective_concurrency_max: int | None = None
 
 
 class ColdJitFinding(BaseModel):
@@ -207,9 +249,14 @@ class TelemetryAnomaly(BaseModel):
     """Detected streaming telemetry defect (e.g., missed reasoning delta or buffered SSE)."""
 
     scenario_id: str
-    code: Literal["TPOT_NEAR_ZERO", "TTFT_DOMINATES_WALL", "ZERO_OUTPUT_TOKENS"]
+    code: Literal[
+        "TPOT_NEAR_ZERO",
+        "TTFT_DOMINATES_WALL",
+        "ZERO_OUTPUT_TOKENS",
+        "CONCURRENCY_OVERLAP_MISMATCH",
+    ]
     message: str
-    source: Literal["candidate", "incumbent", "competitor"] = "candidate"
+    source: Literal["candidate", "incumbent", "competitor", "comparison"] = "candidate"
 
 
 class NoiseCalibrationV1(BaseModel):
@@ -290,13 +337,28 @@ class ReceiptV1(BaseModel):
     certification_eligible: bool = True
     certification_block_reasons: list[str] = Field(default_factory=list)
     fingerprint: EngineFingerprint
+    render_fingerprint: str | None = None
     gates: GateSuiteResult
     scenarios: list[ScenarioMetrics] = Field(default_factory=list)
+    goodput: GoodputSummary | None = None
     cold_jit_findings: list[ColdJitFinding] = Field(default_factory=list)
     telemetry_anomalies: list[TelemetryAnomaly] = Field(default_factory=list)
     logprob_drift: LogprobDriftResult | None = None
     agent_trace: AgentTraceGoodputMetrics | None = None
     notes: str = ""
+
+    @model_validator(mode="after")
+    def _sync_render_fingerprint(self) -> ReceiptV1:
+        fp_rf = (self.fingerprint.render_fingerprint or "").strip() or None
+        rec_rf = (self.render_fingerprint or "").strip() or None
+        if fp_rf is not None and rec_rf is not None and fp_rf != rec_rf:
+            raise ValueError(
+                f"Conflicting render_fingerprint values: receipt={rec_rf!r} vs fingerprint={fp_rf!r}"
+            )
+        resolved = rec_rf if rec_rf is not None else fp_rf
+        self.render_fingerprint = resolved
+        self.fingerprint.render_fingerprint = resolved
+        return self
 
     def scenario_map(self) -> dict[str, ScenarioMetrics]:
         return {s.scenario_id: s for s in self.scenarios}
@@ -343,7 +405,13 @@ class RegressionPolicy(BaseModel):
     max_goodput_regression_pct: float = Field(
         default=3.0,
         ge=0.0,
-        description="Maximum allowed Agent-Trace strict-SLO goodput TPS drop (%) before REJECTED.",
+        description="Maximum allowed Agent-Trace or request-level Goodput drop (%) before REJECTED.",
+    )
+    min_slo_pass_rate: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Optional minimum request-level joint SLO pass rate (0..1).",
     )
     max_lost_kv_reuse_regression_pct: float = Field(
         default=5.0,
@@ -353,6 +421,19 @@ class RegressionPolicy(BaseModel):
     min_completion_rate: float = Field(default=0.99, gt=0.0, le=1.0)
     require_gates_pass: bool = True
     reject_telemetry_anomalies: bool = True
+    max_concurrency_overlap_ratio: float = Field(
+        default=1.5,
+        gt=1.0,
+        description="Flag CONCURRENCY_OVERLAP_MISMATCH when max/min effective_concurrency_mean >= ratio.",
+    )
+    reject_concurrency_overlap_mismatch: bool = Field(
+        default=False,
+        description="If true, reject comparisons when effective stream concurrency diverges beyond ratio.",
+    )
+    fail_on_render_fingerprint_mismatch: bool = Field(
+        default=True,
+        description="Fail-stop (REJECTED) when candidate and incumbent have differing non-null render_fingerprint values.",
+    )
 
 
 class ScenarioDelta(BaseModel):
@@ -363,15 +444,24 @@ class ScenarioDelta(BaseModel):
     candidate_ttft_ms: float
     candidate_tpot_ms: float
     candidate_itl_p99_ms: float = 0.0
+    candidate_sse_gap_p99_ms: float | None = None
     candidate_tps: float
+    candidate_goodput_qps: float | None = None
+    candidate_slo_pass_rate: float | None = None
+    candidate_effective_concurrency_mean: float | None = None
     incumbent_ttft_ms: float | None = None
     incumbent_tpot_ms: float | None = None
     incumbent_itl_p99_ms: float | None = None
+    incumbent_sse_gap_p99_ms: float | None = None
     incumbent_tps: float | None = None
+    incumbent_goodput_qps: float | None = None
+    incumbent_slo_pass_rate: float | None = None
+    incumbent_effective_concurrency_mean: float | None = None
     vs_incumbent_ttft_pct: float | None = None
     vs_incumbent_tpot_pct: float | None = None
     vs_incumbent_itl_p99_pct: float | None = None
     vs_incumbent_tps_pct: float | None = None
+    vs_incumbent_goodput_qps_pct: float | None = None
     competitor_ttft_ms: float | None = None
     competitor_tpot_ms: float | None = None
     competitor_itl_p99_ms: float | None = None
@@ -380,6 +470,7 @@ class ScenarioDelta(BaseModel):
     vs_competitor_tpot_pct: float | None = None
     vs_competitor_itl_p99_pct: float | None = None
     vs_competitor_tps_pct: float | None = None
+    concurrency_overlap_mismatch: bool = False
     telemetry_anomalous: bool = False
     regressed: bool = False
     regression_reasons: list[str] = Field(default_factory=list)
@@ -391,9 +482,12 @@ class ComparisonVerdict(BaseModel):
     schema_version: Literal["evalith.verdict.v1"] = "evalith.verdict.v1"
     status: VerdictStatus
     weighted_tps_gain_pct: float | None = None
+    weighted_goodput_gain_pct: float | None = None
     agent_trace_goodput_gain_pct: float | None = None
     gates_passed: bool
+    render_fingerprint_mismatch: bool = False
     reasons: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
     cold_jit_warnings: list[ColdJitFinding] = Field(default_factory=list)
     telemetry_anomalies: list[TelemetryAnomaly] = Field(default_factory=list)
     deltas: list[ScenarioDelta] = Field(default_factory=list)

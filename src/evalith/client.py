@@ -8,11 +8,79 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
+from evalith.telemetry import extract_render_fingerprint_from_prometheus
+
 
 def validate_token_count(value: object) -> int:
     if type(value) is not int or value < 0:
         raise ValueError("Token usage must be a non-negative integer")
     return value
+
+
+def normalize_chunk_itl(
+    sse_gap_ms: list[float],
+    *,
+    chunk_count: int,
+    completion_tokens: int,
+    chunk_token_counts: list[int | None] | None = None,
+) -> list[float]:
+    """Derive per-token ITL from inter-frame SSE gaps, accounting for multi-token chunks.
+
+    - ``sse_gap_ms`` records the raw wall-clock gaps between consecutive non-empty SSE frames.
+    - When chunks carry explicit per-chunk token counts (e.g., from streaming logprobs or
+      incremental usage), each gap ``g`` covering ``k`` tokens yields ``k`` per-token intervals
+      of ``g / k``.
+    - Otherwise, when ``completion_tokens > chunk_count > 1``, each SSE gap is normalized by
+      ``completion_tokens / chunk_count`` so multi-token chunking does not inflate token ITL.
+    - For 1-token-per-chunk streams, ``itl_ms`` equals ``sse_gap_ms``.
+    """
+    if not sse_gap_ms:
+        return []
+    if (
+        chunk_token_counts is not None
+        and len(chunk_token_counts) == len(sse_gap_ms)
+        and all(c is not None and c > 0 for c in chunk_token_counts)
+    ):
+        normalized: list[float] = []
+        for gap, tok_cnt in zip(sse_gap_ms, chunk_token_counts, strict=True):
+            assert tok_cnt is not None
+            per_tok = gap / float(tok_cnt)
+            normalized.extend([per_tok] * tok_cnt)
+        return normalized
+    if chunk_count > 1 and completion_tokens > chunk_count:
+        toks_per_chunk = completion_tokens / float(chunk_count)
+        return [gap / toks_per_chunk for gap in sse_gap_ms]
+    return list(sse_gap_ms)
+
+
+def _extract_rf_from_json(payload: object, *, model: str = "") -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    for key in ("render_fingerprint", "rf1"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for nested_key in ("metadata", "meta", "engine_info"):
+        nested = payload.get(nested_key)
+        if isinstance(nested, dict):
+            found = _extract_rf_from_json(nested, model=model)
+            if found is not None:
+                return found
+    data_list = payload.get("data")
+    if isinstance(data_list, list):
+        matched = [
+            item
+            for item in data_list
+            if isinstance(item, dict) and model and item.get("id") == model
+        ]
+        ordered = matched + [
+            item for item in data_list if isinstance(item, dict) and item not in matched
+        ]
+        for item in ordered:
+            found = _extract_rf_from_json(item, model=model)
+            if found is not None:
+                return found
+    return None
 
 
 @dataclass(frozen=True)
@@ -27,7 +95,11 @@ class ChatCompletionResult:
     ttft_ms: float
     tpot_ms: float
     itl_ms: list[float] = field(default_factory=list)
+    sse_gap_ms: list[float] = field(default_factory=list)
+    sse_chunk_count: int = 0
     wall_s: float = 0.0
+    first_token_ts: float | None = None
+    last_token_ts: float | None = None
     content: str = ""
     reasoning_content: str = ""
     token_logprobs: list[dict[str, float]] = field(default_factory=list)
@@ -38,6 +110,10 @@ class ChatCompletionResult:
     reported_usage: bool = False
     reported_cache: bool = False
     stream_done: bool = False
+
+    @property
+    def e2el_ms(self) -> float:
+        return self.wall_s * 1000.0
 
     @property
     def combined_text(self) -> str:
@@ -78,6 +154,53 @@ class OpenAIEndpointClient:
             except Exception:
                 continue
         return False
+
+    def probe_render_fingerprint(
+        self,
+        *,
+        metrics_url: str | None = None,
+        timeout_s: float = 5.0,
+    ) -> str | None:
+        """Probe render_fingerprint (rf1) from /health, /v1/models, or Prometheus /metrics.
+
+        Returns ``None`` when unavailable; never fabricates a fingerprint.
+        """
+        for path in ("/health", "/v1/models"):
+            req = urllib.request.Request(f"{self.base_url}{path}", headers=self._headers())
+            try:
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    if not (200 <= resp.status < 300):
+                        continue
+                    for header_key in ("X-Render-Fingerprint", "X-Engine-Render-Fingerprint"):
+                        hdr = resp.headers.get(header_key)
+                        if isinstance(hdr, str) and hdr.strip():
+                            return hdr.strip()
+                    raw = resp.read().decode("utf-8", errors="ignore").strip()
+                    if not raw:
+                        continue
+                    try:
+                        parsed = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    found = _extract_rf_from_json(parsed, model=self.model)
+                    if found is not None:
+                        return found
+            except Exception:
+                continue
+
+        prom_url = metrics_url or f"{self.base_url}/metrics"
+        headers: dict[str, str] = {}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(prom_url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                if 200 <= resp.status < 300:
+                    text = resp.read().decode("utf-8", errors="ignore")
+                    return extract_render_fingerprint_from_prometheus(text)
+        except Exception:
+            return None
+        return None
 
     def chat_completion(
         self,
@@ -287,11 +410,14 @@ class OpenAIEndpointClient:
     ) -> ChatCompletionResult:
         t_first: float | None = None
         t_prev: float | None = None
-        itl_ms: list[float] = []
+        t_last: float | None = None
+        sse_gap_ms: list[float] = []
+        chunk_token_counts: list[int | None] = []
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         in_toks = 0
         out_toks = 0
+        prev_usage_out = 0
         cached = 0
         chunk_count = 0
         calls: dict[int, dict] = {}
@@ -309,14 +435,28 @@ class OpenAIEndpointClient:
                     done = True
                     break
                 data = json.loads(payload_str)
+                usage = data.get("usage")
+                chunk_usage_delta: int | None = None
+                if usage:
+                    in_toks = validate_token_count(usage.get("prompt_tokens", in_toks))
+                    new_out = validate_token_count(usage.get("completion_tokens", out_toks))
+                    if new_out > prev_usage_out:
+                        chunk_usage_delta = new_out - prev_usage_out
+                        prev_usage_out = new_out
+                    out_toks = new_out
+                    c_val = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                    if c_val is not None:
+                        reported_cache = True
+                        cached = validate_token_count(c_val)
                 choices = data.get("choices") or []
                 if choices:
-                    delta = choices[0].get("delta") or {}
-                    if completion and (len(choices) != 1 or choices[0].get("index", 0) != 0):
+                    choice0 = choices[0]
+                    delta = choice0.get("delta") or {}
+                    if completion and (len(choices) != 1 or choice0.get("index", 0) != 0):
                         raise ValueError("unexpected completion choices")
-                    c_piece = (choices[0].get("text") if completion else delta.get("content")) or ""
+                    c_piece = (choice0.get("text") if completion else delta.get("content")) or ""
                     r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
-                    finish_reason = choices[0].get("finish_reason") or finish_reason
+                    finish_reason = choice0.get("finish_reason") or finish_reason
                     fragments = delta.get("tool_calls") or []
                     for part in fragments:
                         index = part.get("index", 0)
@@ -333,21 +473,21 @@ class OpenAIEndpointClient:
                         if t_first is None:
                             t_first = now
                         elif t_prev is not None:
-                            itl_ms.append((now - t_prev) * 1000.0)
+                            sse_gap_ms.append((now - t_prev) * 1000.0)
+                            lp_entries = (choice0.get("logprobs") or {}).get("content")
+                            if isinstance(lp_entries, list) and len(lp_entries) > 0:
+                                chunk_token_counts.append(len(lp_entries))
+                            elif chunk_usage_delta is not None and chunk_usage_delta > 0:
+                                chunk_token_counts.append(chunk_usage_delta)
+                            else:
+                                chunk_token_counts.append(None)
                         t_prev = now
+                        t_last = now
                         chunk_count += 1
                         if c_piece:
                             content_parts.append(str(c_piece))
                         if r_piece:
                             reasoning_parts.append(str(r_piece))
-                usage = data.get("usage")
-                if usage:
-                    in_toks = validate_token_count(usage.get("prompt_tokens", in_toks))
-                    out_toks = validate_token_count(usage.get("completion_tokens", out_toks))
-                    c_val = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-                    if c_val is not None:
-                        reported_cache = True
-                        cached = validate_token_count(c_val)
 
         t_end = time.perf_counter()
         wall_s = t_end - t0
@@ -357,6 +497,12 @@ class OpenAIEndpointClient:
         ttft_ms = ((t_first or t_end) - t0) * 1000.0
         decode_s = max(0.0, t_end - (t_first or t_end))
         tpot_ms = (decode_s * 1000.0 / max(out_toks - 1, 1)) if out_toks > 1 else 0.0
+        itl_ms = normalize_chunk_itl(
+            sse_gap_ms,
+            chunk_count=chunk_count,
+            completion_tokens=out_toks,
+            chunk_token_counts=chunk_token_counts,
+        )
         return ChatCompletionResult(
             ok=200 <= status < 300,
             status_code=status,
@@ -366,7 +512,11 @@ class OpenAIEndpointClient:
             ttft_ms=ttft_ms,
             tpot_ms=tpot_ms,
             itl_ms=itl_ms,
+            sse_gap_ms=sse_gap_ms,
+            sse_chunk_count=chunk_count,
             wall_s=wall_s,
+            first_token_ts=t_first,
+            last_token_ts=t_last,
             tool_calls=[calls[i] for i in sorted(calls)],
             finish_reason=finish_reason,
             stream_done=done,

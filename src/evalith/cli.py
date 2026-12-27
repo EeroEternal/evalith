@@ -55,13 +55,18 @@ from evalith.logprob_probe import (
 )
 from evalith.long_agent import LongAgentPlan, run_long_agent
 from evalith.privacy import find_privacy_violations, sanitize_text
-from evalith.runner import run_suite_scenarios
+from evalith.runner import (
+    aggregate_goodput_summaries,
+    probe_render_fingerprint,
+    run_suite_scenarios,
+)
 from evalith.schema import (
     AgentTraceSloSpec,
     EngineFingerprint,
     GateSuiteResult,
     ReceiptV1,
     RegressionPolicy,
+    SloSpec,
     VerdictStatus,
 )
 from evalith.suites import list_builtin_suites, load_deploy_profile, load_suite
@@ -221,6 +226,10 @@ def run_cmd(
     min_tps_gain: float = typer.Option(1.0, "--min-tps-gain"),
     max_itl_p99_regression: float = typer.Option(25.0, "--max-itl-p99-regression"),
     max_itl_p99_ms: float | None = typer.Option(None, "--max-itl-p99-ms"),
+    slo_ttft_ms: float | None = typer.Option(None, "--slo-ttft-ms"),
+    slo_tpot_ms: float | None = typer.Option(None, "--slo-tpot-ms"),
+    slo_e2el_ms: float | None = typer.Option(None, "--slo-e2el-ms"),
+    slo_sse_gap_p99_ms: float | None = typer.Option(None, "--slo-sse-gap-p99-ms"),
     allow_inferred_apc: bool = typer.Option(False, "--allow-inferred-apc"),
 ) -> None:
     """Run fail-stop gates + declarative serving matrix and emit sanitized Receipt v1 + verdict."""
@@ -230,6 +239,8 @@ def run_cmd(
     if not client.check_health():
         console.print(f"[red]Endpoint unhealthy or unreachable: {endpoint}[/red]")
         raise typer.Exit(code=2)
+
+    render_fp = probe_render_fingerprint(client)
 
     if skip_gates:
         gate_res = GateSuiteResult(passed=False, failed_case_ids=["gates_skipped"])
@@ -253,7 +264,9 @@ def run_cmd(
                     model=model,
                     hardware=hardware,
                     tp_size=tp_size,
+                    render_fingerprint=render_fp,
                 ),
+                render_fingerprint=render_fp,
                 gates=gate_res,
             )
             if save_receipt_path is not None:
@@ -267,8 +280,18 @@ def run_cmd(
             f"| TPOT={m.tpot_mean_ms:5.2f}ms | TPS={m.output_tps:7.1f} tok/s | wall={m.wall_s:5.2f}s"
         )
 
+    slo_override = (
+        SloSpec(
+            ttft_ms=slo_ttft_ms,
+            tpot_ms=slo_tpot_ms,
+            e2el_ms=slo_e2el_ms,
+            sse_gap_p99_ms=slo_sse_gap_p99_ms,
+        )
+        if any(v is not None for v in (slo_ttft_ms, slo_tpot_ms, slo_e2el_ms, slo_sse_gap_p99_ms))
+        else None
+    )
     scenarios, jit_findings = run_suite_scenarios(
-        client, spec, run_nonce=run_id, progress_cb=_on_scenario
+        client, spec, run_nonce=run_id, slo_override=slo_override, progress_cb=_on_scenario
     )
     telem_anomalies = detect_telemetry_anomalies(scenarios, source="candidate")
     receipt = ReceiptV1(
@@ -281,9 +304,12 @@ def run_cmd(
             model=model,
             hardware=hardware,
             tp_size=tp_size,
+            render_fingerprint=render_fp,
         ),
+        render_fingerprint=render_fp,
         gates=gate_res,
         scenarios=scenarios,
+        goodput=aggregate_goodput_summaries(scenarios),
         cold_jit_findings=jit_findings,
         telemetry_anomalies=telem_anomalies,
     )
@@ -824,6 +850,7 @@ def agent_trace_cmd(
         tp_size=tp_size,
         run_nonce=run_id,
     )
+    render_fp = probe_render_fingerprint(client)
     receipt = ReceiptV1(
         evalith_version=__version__,
         run_id=run_id,
@@ -834,7 +861,9 @@ def agent_trace_cmd(
             model=model,
             hardware=hardware,
             tp_size=tp_size,
+            render_fingerprint=render_fp,
         ),
+        render_fingerprint=render_fp,
         gates=gate_res,
         agent_trace=metrics,
     )
@@ -865,7 +894,11 @@ def compare_cmd(
     min_tps_gain: float = typer.Option(1.0, "--min-tps-gain"),
     max_itl_p99_regression: float = typer.Option(25.0, "--max-itl-p99-regression"),
     max_itl_p99_ms: float | None = typer.Option(None, "--max-itl-p99-ms"),
+    max_goodput_regression: float = typer.Option(3.0, "--max-goodput-regression"),
     allow_telemetry_anomalies: bool = typer.Option(False, "--allow-telemetry-anomalies"),
+    allow_render_fingerprint_mismatch: bool = typer.Option(
+        False, "--allow-render-fingerprint-mismatch"
+    ),
     markdown_out: Path | None = typer.Option(None, "--markdown-out"),
 ) -> None:
     """Compare saved ReceiptV1 JSON artifacts and emit admission verdict + PR Markdown."""
@@ -876,8 +909,10 @@ def compare_cmd(
         max_tps_regression_pct=max_tps_regression,
         max_itl_p99_regression_pct=max_itl_p99_regression,
         max_itl_p99_absolute_ms=max_itl_p99_ms,
+        max_goodput_regression_pct=max_goodput_regression,
         min_weighted_tps_gain_pct=min_tps_gain,
         reject_telemetry_anomalies=not allow_telemetry_anomalies,
+        fail_on_render_fingerprint_mismatch=not allow_render_fingerprint_mismatch,
     )
     verdict = evaluate_verdict(
         cand_rec, incumbent=inc_rec, competitor=comp_rec, policy=policy
@@ -956,6 +991,10 @@ def sandbox_run_cmd(
             min_tps_gain=1.0,
             max_itl_p99_regression=25.0,
             max_itl_p99_ms=None,
+            slo_ttft_ms=None,
+            slo_tpot_ms=None,
+            slo_e2el_ms=None,
+            slo_sse_gap_p99_ms=None,
             allow_inferred_apc=False,
         )
 

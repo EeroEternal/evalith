@@ -271,8 +271,37 @@ def evaluate_verdict(
     comp_bad_sids = {a.scenario_id for a in comp_anomalies}
 
     reasons: list[str] = []
+    warnings: list[str] = []
     deltas: list[ScenarioDelta] = []
     any_regression = False
+
+    # Cross-run render_fingerprint (rf1) identity check when both runs expose non-null values.
+    cand_rf = (candidate.render_fingerprint or candidate.fingerprint.render_fingerprint or "").strip() or None
+    inc_rf = (
+        (incumbent.render_fingerprint or incumbent.fingerprint.render_fingerprint or "").strip() or None
+        if incumbent is not None
+        else None
+    )
+    comp_rf = (
+        (competitor.render_fingerprint or competitor.fingerprint.render_fingerprint or "").strip() or None
+        if competitor is not None
+        else None
+    )
+    rf_mismatch = False
+    if cand_rf is not None and inc_rf is not None and cand_rf != inc_rf:
+        rf_mismatch = True
+        rf_msg = (
+            f"RENDER_FINGERPRINT_MISMATCH: candidate={cand_rf!r} != incumbent={inc_rf!r}; "
+            "runs used incompatible chat/tokenizer/render configurations."
+        )
+        warnings.append(rf_msg)
+        if pol.fail_on_render_fingerprint_mismatch:
+            any_regression = True
+            reasons.append(rf_msg)
+    if cand_rf is not None and comp_rf is not None and cand_rf != comp_rf:
+        warnings.append(
+            f"RENDER_FINGERPRINT_MISMATCH (competitor): candidate={cand_rf!r} != competitor={comp_rf!r}."
+        )
 
     if pol.require_gates_pass and not candidate.gates.passed:
         reasons.append(
@@ -286,6 +315,8 @@ def evaluate_verdict(
 
     weighted_gain_num = 0.0
     weighted_gain_den = 0.0
+    weighted_gp_num = 0.0
+    weighted_gp_den = 0.0
 
     for sc in candidate.scenarios:
         inc = inc_map.get(sc.scenario_id)
@@ -310,6 +341,11 @@ def evaluate_verdict(
             else _pct_change(sc.itl_p99_ms, inc.itl_p99_ms if inc else None)
         )
         inc_tps_pct = _pct_change(sc.output_tps, inc.output_tps if inc else None)
+        inc_gp_pct = (
+            _pct_change(sc.goodput.goodput_qps, inc.goodput.goodput_qps)
+            if (sc.goodput is not None and inc is not None and inc.goodput is not None)
+            else None
+        )
 
         comp_ttft_pct = (
             None
@@ -329,13 +365,64 @@ def evaluate_verdict(
         comp_tps_pct = _pct_change(sc.output_tps, comp.output_tps if comp else None)
 
         reg_reasons: list[str] = []
+        overlap_mismatch = False
+        if (
+            inc is not None
+            and sc.effective_concurrency_mean is not None
+            and inc.effective_concurrency_mean is not None
+            and sc.effective_concurrency_mean > 0.0
+            and inc.effective_concurrency_mean > 0.0
+        ):
+            hi_c = max(sc.effective_concurrency_mean, inc.effective_concurrency_mean)
+            lo_c = min(sc.effective_concurrency_mean, inc.effective_concurrency_mean)
+            c_ratio = hi_c / lo_c
+            if c_ratio >= pol.max_concurrency_overlap_ratio:
+                overlap_mismatch = True
+                ov_msg = (
+                    f"CONCURRENCY_OVERLAP_MISMATCH ({sc.scenario_id}): candidate "
+                    f"effective_concurrency_mean={sc.effective_concurrency_mean:.2f} vs "
+                    f"incumbent={inc.effective_concurrency_mean:.2f} "
+                    f"(ratio={c_ratio:.2f}x >= {pol.max_concurrency_overlap_ratio:.2f}x); "
+                    "TPOT comparison may not be apples-to-apples."
+                )
+                warnings.append(ov_msg)
+                all_anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id=sc.scenario_id,
+                        code="CONCURRENCY_OVERLAP_MISMATCH",
+                        source="comparison",
+                        message=ov_msg,
+                    )
+                )
+                if pol.reject_concurrency_overlap_mismatch:
+                    reg_reasons.append(
+                        f"CONCURRENCY_OVERLAP_MISMATCH "
+                        f"({sc.effective_concurrency_mean:.2f} vs {inc.effective_concurrency_mean:.2f}, "
+                        f"{c_ratio:.2f}x)"
+                    )
+
         if sc.completion_rate < pol.min_completion_rate:
             reg_reasons.append(
                 f"completion_rate={sc.completion_rate:.3f} < {pol.min_completion_rate:.3f}"
             )
+        if (
+            sc.goodput is not None
+            and pol.min_slo_pass_rate is not None
+            and sc.goodput.slo_pass_rate < pol.min_slo_pass_rate
+        ):
+            reg_reasons.append(
+                f"SLO pass rate={sc.goodput.slo_pass_rate:.3f} < {pol.min_slo_pass_rate:.3f}"
+            )
         if inc_tps_pct is not None and inc_tps_pct < -pol.max_tps_regression_pct:
             reg_reasons.append(
                 f"TPS regressed {inc_tps_pct:+.2f}% (limit -{pol.max_tps_regression_pct:.1f}%)"
+            )
+        if inc_gp_pct is not None and inc_gp_pct < -pol.max_goodput_regression_pct:
+            assert sc.goodput is not None and inc is not None and inc.goodput is not None
+            reg_reasons.append(
+                f"Goodput QPS regressed {inc_gp_pct:+.2f}% "
+                f"({inc.goodput.goodput_qps:.3f} -> {sc.goodput.goodput_qps:.3f} qps, "
+                f"limit -{pol.max_goodput_regression_pct:.1f}%)"
             )
         if inc_ttft_pct is not None and inc_ttft_pct > pol.max_ttft_regression_pct:
             reg_reasons.append(
@@ -370,10 +457,13 @@ def evaluate_verdict(
             any_regression = True
             reasons.append(f"{sc.scenario_id}: {'; '.join(reg_reasons)}")
 
+        w = weights.get(sc.scenario_id, 1.0)
         if inc_tps_pct is not None:
-            w = weights.get(sc.scenario_id, 1.0)
             weighted_gain_num += w * inc_tps_pct
             weighted_gain_den += w
+        if inc_gp_pct is not None:
+            weighted_gp_num += w * inc_gp_pct
+            weighted_gp_den += w
 
         deltas.append(
             ScenarioDelta(
@@ -382,15 +472,26 @@ def evaluate_verdict(
                 candidate_ttft_ms=sc.ttft_mean_ms,
                 candidate_tpot_ms=sc.tpot_mean_ms,
                 candidate_itl_p99_ms=sc.itl_p99_ms,
+                candidate_sse_gap_p99_ms=sc.sse_gap_p99_ms,
                 candidate_tps=sc.output_tps,
+                candidate_goodput_qps=sc.goodput.goodput_qps if sc.goodput else None,
+                candidate_slo_pass_rate=sc.goodput.slo_pass_rate if sc.goodput else None,
+                candidate_effective_concurrency_mean=sc.effective_concurrency_mean,
                 incumbent_ttft_ms=inc.ttft_mean_ms if inc else None,
                 incumbent_tpot_ms=inc.tpot_mean_ms if inc else None,
                 incumbent_itl_p99_ms=inc.itl_p99_ms if inc else None,
+                incumbent_sse_gap_p99_ms=inc.sse_gap_p99_ms if inc else None,
                 incumbent_tps=inc.output_tps if inc else None,
+                incumbent_goodput_qps=inc.goodput.goodput_qps if (inc and inc.goodput) else None,
+                incumbent_slo_pass_rate=inc.goodput.slo_pass_rate if (inc and inc.goodput) else None,
+                incumbent_effective_concurrency_mean=(
+                    inc.effective_concurrency_mean if inc else None
+                ),
                 vs_incumbent_ttft_pct=inc_ttft_pct,
                 vs_incumbent_tpot_pct=inc_tpot_pct,
                 vs_incumbent_itl_p99_pct=inc_itl_pct,
                 vs_incumbent_tps_pct=inc_tps_pct,
+                vs_incumbent_goodput_qps_pct=inc_gp_pct,
                 competitor_ttft_ms=comp.ttft_mean_ms if comp else None,
                 competitor_tpot_ms=comp.tpot_mean_ms if comp else None,
                 competitor_itl_p99_ms=comp.itl_p99_ms if comp else None,
@@ -399,6 +500,7 @@ def evaluate_verdict(
                 vs_competitor_tpot_pct=comp_tpot_pct,
                 vs_competitor_itl_p99_pct=comp_itl_pct,
                 vs_competitor_tps_pct=comp_tps_pct,
+                concurrency_overlap_mismatch=overlap_mismatch,
                 telemetry_anomalous=(cand_bad or inc_bad or comp_bad),
                 regressed=bool(reg_reasons),
                 regression_reasons=reg_reasons,
@@ -408,6 +510,36 @@ def evaluate_verdict(
     weighted_tps_gain = (
         round(weighted_gain_num / weighted_gain_den, 2) if weighted_gain_den > 0.0 else None
     )
+    weighted_goodput_gain = (
+        round(weighted_gp_num / weighted_gp_den, 2) if weighted_gp_den > 0.0 else None
+    )
+
+    # Receipt-level Goodput fallback when scenario-level Goodput was not attached.
+    if weighted_goodput_gain is None and candidate.goodput is not None:
+        if (
+            pol.min_slo_pass_rate is not None
+            and not any(sc.goodput is not None for sc in candidate.scenarios)
+            and candidate.goodput.slo_pass_rate < pol.min_slo_pass_rate
+        ):
+            any_regression = True
+            reasons.append(
+                f"receipt goodput: SLO pass rate={candidate.goodput.slo_pass_rate:.3f} "
+                f"< {pol.min_slo_pass_rate:.3f}"
+            )
+        if incumbent is not None and incumbent.goodput is not None:
+            weighted_goodput_gain = _pct_change(
+                candidate.goodput.goodput_qps, incumbent.goodput.goodput_qps
+            )
+            if (
+                weighted_goodput_gain is not None
+                and weighted_goodput_gain < -pol.max_goodput_regression_pct
+            ):
+                any_regression = True
+                reasons.append(
+                    f"receipt goodput: Goodput QPS regressed {weighted_goodput_gain:+.2f}% "
+                    f"({incumbent.goodput.goodput_qps:.3f} -> {candidate.goodput.goodput_qps:.3f} qps, "
+                    f"limit -{pol.max_goodput_regression_pct:.1f}%)"
+                )
 
     # Agent-Trace Strict SLO Goodput comparison (Phase 3) when receipts carry `agent_trace`.
     agent_goodput_gain: float | None = None
@@ -492,9 +624,12 @@ def evaluate_verdict(
     return ComparisonVerdict(
         status=status,
         weighted_tps_gain_pct=weighted_tps_gain,
+        weighted_goodput_gain_pct=weighted_goodput_gain,
         agent_trace_goodput_gain_pct=agent_goodput_gain,
         gates_passed=candidate.gates.passed,
+        render_fingerprint_mismatch=rf_mismatch,
         reasons=reasons,
+        warnings=warnings,
         cold_jit_warnings=list(candidate.cold_jit_findings),
         telemetry_anomalies=all_anomalies,
         deltas=deltas,
@@ -539,8 +674,14 @@ def render_markdown_report(
         f"- **Gates**: {'PASS' if candidate.gates.passed else 'FAIL'} "
         f"({sum(1 for c in candidate.gates.cases if c.passed)}/{len(candidate.gates.cases)})",
     ]
+    if candidate.render_fingerprint:
+        lines.append(f"- **Render Fingerprint**: `{candidate.render_fingerprint}`")
     if verdict.weighted_tps_gain_pct is not None:
         lines.append(f"- **Weighted TPS Gain vs Incumbent**: `{verdict.weighted_tps_gain_pct:+.2f}%`")
+    if verdict.weighted_goodput_gain_pct is not None:
+        lines.append(
+            f"- **Weighted Goodput QPS Gain vs Incumbent**: `{verdict.weighted_goodput_gain_pct:+.2f}%`"
+        )
     if verdict.agent_trace_goodput_gain_pct is not None:
         lines.append(
             f"- **Agent-Trace Strict-SLO Goodput Gain vs Incumbent**: "
@@ -548,6 +689,12 @@ def render_markdown_report(
         )
     for r in verdict.reasons:
         lines.append(f"- **Note**: {r}")
+
+    if verdict.warnings:
+        lines.append("")
+        lines.append("#### Comparison Warnings")
+        for w in verdict.warnings:
+            lines.append(f"- ⚠️ {w}")
 
     if verdict.telemetry_anomalies:
         lines.append("")
@@ -603,6 +750,49 @@ def render_markdown_report(
                 else:
                     row.extend(["—", "—"])
             lines.append("| " + " | ".join(row) + " |")
+
+    if any(
+        d.candidate_goodput_qps is not None or d.candidate_effective_concurrency_mean is not None
+        for d in verdict.deltas
+    ):
+        lines.append("")
+        lines.append("#### Goodput & Effective Concurrency Telemetry")
+        lines.append(
+            "| Scenario | Goodput QPS | SLO Pass Rate | vs Incumbent Goodput | "
+            "SSE Gap p99 (ms) | Effective Concurrency (Cand / Inc) |"
+        )
+        lines.append("|---|---|---|---|---|---|")
+        for d in verdict.deltas:
+            gp_s = f"`{d.candidate_goodput_qps:.3f}`" if d.candidate_goodput_qps is not None else "—"
+            pr_s = (
+                f"`{d.candidate_slo_pass_rate * 100:.1f}%`"
+                if d.candidate_slo_pass_rate is not None
+                else "—"
+            )
+            gp_pct = (
+                f"**`{d.vs_incumbent_goodput_qps_pct:+.1f}%`**"
+                if d.vs_incumbent_goodput_qps_pct is not None
+                else "—"
+            )
+            sse_s = (
+                f"`{d.candidate_sse_gap_p99_ms:.1f}`"
+                if d.candidate_sse_gap_p99_ms is not None
+                else "—"
+            )
+            c_eff = (
+                f"{d.candidate_effective_concurrency_mean:.2f}"
+                if d.candidate_effective_concurrency_mean is not None
+                else "—"
+            )
+            i_eff = (
+                f"{d.incumbent_effective_concurrency_mean:.2f}"
+                if d.incumbent_effective_concurrency_mean is not None
+                else "—"
+            )
+            eff_cell = f"`{c_eff} / {i_eff}` ⚠️" if d.concurrency_overlap_mismatch else f"`{c_eff} / {i_eff}`"
+            lines.append(
+                f"| {d.title} | {gp_s} | {pr_s} | {gp_pct} | {sse_s} | {eff_cell} |"
+            )
 
     if candidate.agent_trace is not None:
         at = candidate.agent_trace

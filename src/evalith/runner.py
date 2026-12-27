@@ -5,10 +5,18 @@ from __future__ import annotations
 import math
 import random
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 from evalith.client import ChatCompletionResult, OpenAIEndpointClient
-from evalith.schema import ColdJitFinding, ScenarioMetrics, ScenarioSpec, SuiteSpec
+from evalith.schema import (
+    ColdJitFinding,
+    GoodputSummary,
+    ScenarioMetrics,
+    ScenarioSpec,
+    SloSpec,
+    SuiteSpec,
+)
 
 # Safe common ASCII words that tokenize cleanly across Qwen, DeepSeek, Llama, and Mistral BPEs.
 _VOCAB: tuple[str, ...] = (
@@ -68,12 +76,164 @@ class CalibratedPromptBuilder:
         return body
 
 
+def probe_render_fingerprint(
+    client: OpenAIEndpointClient,
+    *,
+    metrics_url: str | None = None,
+    timeout_s: float = 5.0,
+) -> str | None:
+    """Capture engine render_fingerprint (rf1) when exposed; returns None if unavailable."""
+    probe_fn = getattr(client, "probe_render_fingerprint", None)
+    if not callable(probe_fn):
+        return None
+    val = probe_fn(metrics_url=metrics_url, timeout_s=timeout_s)
+    return val if isinstance(val, str) and val.strip() else None
+
+
+def compute_effective_concurrency(
+    intervals: Sequence[tuple[float, float]],
+) -> tuple[float | None, int | None]:
+    """Compute time-averaged and peak active stream overlap over [first_token_ts, last_token_ts].
+
+    Returns ``(mean, max)`` over the union of active decode intervals (so strictly serial
+    streams yield ``(1.0, 1)`` and ``N`` fully overlapping streams yield ``(float(N), N)``).
+    Returns ``(None, None)`` when no valid intervals are provided.
+    """
+    valid = [(float(s), float(e)) for s, e in intervals if e >= s]
+    if not valid:
+        return None, None
+
+    non_degenerate = [(s, e) for s, e in valid if e > s]
+    point_counts: dict[float, int] = {}
+    for s, e in valid:
+        if e == s:
+            point_counts[s] = point_counts.get(s, 0) + 1
+
+    if not non_degenerate:
+        max_pts = max(point_counts.values(), default=1)
+        return round(float(max_pts), 3), max_pts
+
+    events: list[tuple[float, int]] = []
+    for s, e in non_degenerate:
+        events.append((s, 1))
+        events.append((e, -1))
+    events.sort(key=lambda item: (item[0], item[1]))
+
+    active = 0
+    max_active = 0
+    weighted_area = 0.0
+    active_union_time = 0.0
+    prev_ts: float | None = None
+
+    idx = 0
+    n_events = len(events)
+    while idx < n_events:
+        ts = events[idx][0]
+        if prev_ts is not None and ts > prev_ts and active > 0:
+            dt = ts - prev_ts
+            weighted_area += active * dt
+            active_union_time += dt
+        # Apply all departures (-1) before arrivals (+1) at identical timestamps.
+        while idx < n_events and events[idx][0] == ts:
+            active += events[idx][1]
+            idx += 1
+        if active > max_active:
+            max_active = active
+        prev_ts = ts
+
+    for pt_ts, pt_cnt in point_counts.items():
+        overlap = pt_cnt + sum(1 for s, e in non_degenerate if s <= pt_ts < e)
+        if overlap > max_active:
+            max_active = overlap
+
+    if active_union_time <= 0.0:
+        return round(float(max(1, max_active)), 3), max(1, max_active)
+    return round(weighted_area / active_union_time, 3), max_active
+
+
+def compute_goodput_summary(
+    results: Sequence[ChatCompletionResult],
+    wall_s: float,
+    slo: SloSpec,
+) -> GoodputSummary:
+    """Evaluate request-level joint SLO Goodput: ok AND all configured SLOs satisfied / wall_s."""
+    total_requests = len(results)
+    passing = 0
+    ttft_viol = 0
+    tpot_viol = 0
+    e2el_viol = 0
+    sse_gap_viol = 0
+
+    for r in results:
+        if not r.ok:
+            continue
+        req_ok = True
+        if slo.ttft_ms is not None and r.ttft_ms > slo.ttft_ms:
+            ttft_viol += 1
+            req_ok = False
+        if slo.tpot_ms is not None and r.tpot_ms > slo.tpot_ms:
+            tpot_viol += 1
+            req_ok = False
+        req_e2el_ms = r.wall_s * 1000.0
+        if slo.e2el_ms is not None and req_e2el_ms > slo.e2el_ms:
+            e2el_viol += 1
+            req_ok = False
+        req_sse_gap_p99 = percentile(list(r.sse_gap_ms), 99.0) if r.sse_gap_ms else 0.0
+        if slo.sse_gap_p99_ms is not None and req_sse_gap_p99 > slo.sse_gap_p99_ms:
+            sse_gap_viol += 1
+            req_ok = False
+        if req_ok:
+            passing += 1
+
+    goodput_qps = round(passing / wall_s, 4) if wall_s > 0.0 else 0.0
+    slo_pass_rate = round(passing / total_requests, 4) if total_requests > 0 else 0.0
+    return GoodputSummary(
+        goodput_qps=goodput_qps,
+        slo_pass_rate=slo_pass_rate,
+        total_requests=total_requests,
+        slo_passing_requests=passing,
+        ttft_violations=ttft_viol,
+        tpot_violations=tpot_viol,
+        e2el_violations=e2el_viol,
+        sse_gap_violations=sse_gap_viol,
+        slo_spec=slo,
+    )
+
+
+def aggregate_goodput_summaries(scenarios: Sequence[ScenarioMetrics]) -> GoodputSummary | None:
+    """Aggregate request-level GoodputSummary across scenarios carrying SLO evaluations."""
+    with_gp = [sc for sc in scenarios if sc.goodput is not None]
+    if not with_gp:
+        return None
+    total_req = sum(sc.goodput.total_requests for sc in with_gp if sc.goodput is not None)
+    passing = sum(sc.goodput.slo_passing_requests for sc in with_gp if sc.goodput is not None)
+    ttft_v = sum(sc.goodput.ttft_violations for sc in with_gp if sc.goodput is not None)
+    tpot_v = sum(sc.goodput.tpot_violations for sc in with_gp if sc.goodput is not None)
+    e2el_v = sum(sc.goodput.e2el_violations for sc in with_gp if sc.goodput is not None)
+    sse_v = sum(sc.goodput.sse_gap_violations for sc in with_gp if sc.goodput is not None)
+    total_wall = sum(sc.wall_s for sc in with_gp)
+    specs = [sc.goodput.slo_spec for sc in with_gp if sc.goodput is not None and sc.goodput.slo_spec is not None]
+    shared_spec = specs[0] if specs and all(s == specs[0] for s in specs) else None
+    return GoodputSummary(
+        goodput_qps=round(passing / total_wall, 4) if total_wall > 0.0 else 0.0,
+        slo_pass_rate=round(passing / total_req, 4) if total_req > 0 else 0.0,
+        total_requests=total_req,
+        slo_passing_requests=passing,
+        ttft_violations=ttft_v,
+        tpot_violations=tpot_v,
+        e2el_violations=e2el_v,
+        sse_gap_violations=sse_v,
+        slo_spec=shared_spec,
+    )
+
+
 def run_suite_scenarios(
     client: OpenAIEndpointClient,
     suite: SuiteSpec,
     *,
     run_nonce: str,
     builder: CalibratedPromptBuilder | None = None,
+    slo_override: SloSpec | None = None,
     progress_cb=None,
 ) -> tuple[list[ScenarioMetrics], list[ColdJitFinding]]:
     """Execute all declarative scenarios in a SuiteSpec and detect cold-JIT anomalies."""
@@ -82,13 +242,24 @@ def run_suite_scenarios(
     jit_findings: list[ColdJitFinding] = []
 
     for idx, spec in enumerate(suite.scenarios):
+        active_slo = slo_override or spec.slo or suite.slo
         first = _run_scenario_once(
-            client, spec, prompt_builder, seed_base=10_000 * (idx + 1), nonce_prefix=f"{run_nonce}-{idx}-a"
+            client,
+            spec,
+            prompt_builder,
+            seed_base=10_000 * (idx + 1),
+            nonce_prefix=f"{run_nonce}-{idx}-a",
+            slo=active_slo,
         )
         selected = first
         if spec.cold_jit_check and first.completed_requests > 0:
             warm = _run_scenario_once(
-                client, spec, prompt_builder, seed_base=10_000 * (idx + 1) + 5000, nonce_prefix=f"{run_nonce}-{idx}-b"
+                client,
+                spec,
+                prompt_builder,
+                seed_base=10_000 * (idx + 1) + 5000,
+                nonce_prefix=f"{run_nonce}-{idx}-b",
+                slo=active_slo,
             )
             if warm.ttft_mean_ms > 0 and (first.ttft_mean_ms / warm.ttft_mean_ms) >= suite.cold_jit_ratio_threshold:
                 ratio = first.ttft_mean_ms / warm.ttft_mean_ms
@@ -120,6 +291,7 @@ def _run_scenario_once(
     *,
     seed_base: int,
     nonce_prefix: str,
+    slo: SloSpec | None = None,
 ) -> ScenarioMetrics:
     n_req = spec.num_requests or spec.concurrency
     prompts: list[str] = []
@@ -177,21 +349,39 @@ def _run_scenario_once(
                 )
             )
     wall_s = max(1e-6, time.perf_counter() - t0)
-    return aggregate_scenario_metrics(spec, results, wall_s)
+    return aggregate_scenario_metrics(spec, results, wall_s, slo=slo)
 
 
 def aggregate_scenario_metrics(
     spec: ScenarioSpec,
     results: list[ChatCompletionResult],
     wall_s: float,
+    *,
+    slo: SloSpec | None = None,
 ) -> ScenarioMetrics:
     ok_res = [r for r in results if r.ok]
     n_total = len(results)
     n_ok = len(ok_res)
     ttfts = [r.ttft_ms for r in ok_res]
     tpots = [r.tpot_ms for r in ok_res]
+    e2els = [r.wall_s * 1000.0 for r in ok_res]
     all_itls = [x for r in ok_res for x in r.itl_ms]
+    all_sse_gaps = [x for r in ok_res for x in r.sse_gap_ms]
     tot_out = sum(r.completion_tokens for r in ok_res)
+
+    intervals = [
+        (r.first_token_ts, r.last_token_ts)
+        for r in ok_res
+        if r.first_token_ts is not None and r.last_token_ts is not None
+    ]
+    eff_conc_mean, eff_conc_max = compute_effective_concurrency(intervals)
+
+    active_slo = slo or spec.slo
+    goodput = (
+        compute_goodput_summary(results, wall_s, active_slo)
+        if active_slo is not None and active_slo.is_configured()
+        else None
+    )
 
     return ScenarioMetrics(
         scenario_id=spec.scenario_id,
@@ -212,4 +402,11 @@ def aggregate_scenario_metrics(
         output_tps=round(tot_out / wall_s, 1),
         wall_s=round(wall_s, 2),
         completion_rate=round(n_ok / n_total, 4) if n_total else 0.0,
+        e2el_mean_ms=round(sum(e2els) / n_ok, 1) if n_ok else None,
+        e2el_p99_ms=round(percentile(e2els, 99.0), 1) if e2els else None,
+        sse_gap_p50_ms=round(percentile(all_sse_gaps, 50.0), 2) if all_sse_gaps else None,
+        sse_gap_p99_ms=round(percentile(all_sse_gaps, 99.0), 2) if all_sse_gaps else None,
+        goodput=goodput,
+        effective_concurrency_mean=eff_conc_mean,
+        effective_concurrency_max=eff_conc_max,
     )

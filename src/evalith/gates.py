@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import json
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Literal
 
 from evalith.client import OpenAIEndpointClient
+from evalith.privacy import sanitize_text
 from evalith.schema import GateCaseResult, GateCaseSpec, GateSuiteResult
+from evalith.telemetry import TelemetrySnapshot
 
 _REPEATED_FILLER = (
     "The quick brown fox jumps over the lazy dog in a quiet valley near the river. "
@@ -339,4 +346,241 @@ def _to_case_result(
         reason=reason,
         sample_excerpt=out.combined_text[:180],
         apc_telemetry_status=apc_telemetry_status,
+    )
+
+
+def check_zero_runtime_recompilations(
+    before_snap: TelemetrySnapshot | None,
+    after_snap: TelemetrySnapshot | None,
+    *,
+    case_id: str = "zero_runtime_recompilations",
+    require_telemetry: bool = True,
+) -> GateCaseResult:
+    """Fail-stop gate verifying zero runtime Triton JIT recompilations between snapshots."""
+    if (
+        before_snap is None
+        or after_snap is None
+        or before_snap.triton_recompilations is None
+        or after_snap.triton_recompilations is None
+    ):
+        return GateCaseResult(
+            case_id=case_id,
+            kind="zero_runtime_recompilations",
+            passed=not require_telemetry,
+            reason=(
+                "TELEMETRY_UNAVAILABLE: triton_recompilations metric missing in "
+                "before/after snapshot."
+            ),
+        )
+
+    before_val = int(before_snap.triton_recompilations)
+    after_val = int(after_snap.triton_recompilations)
+    if after_val < before_val:
+        return GateCaseResult(
+            case_id=case_id,
+            kind="zero_runtime_recompilations",
+            passed=False,
+            reason=(
+                f"COUNTER_RESET: triton_recompilations decreased ({before_val} -> {after_val}); "
+                "cannot verify zero runtime recompilations."
+            ),
+        )
+
+    delta = after_val - before_val
+    if delta > 0:
+        return GateCaseResult(
+            case_id=case_id,
+            kind="zero_runtime_recompilations",
+            passed=False,
+            reason=(
+                f"RUNTIME_JIT_RECOMPILATION: triton_recompilations increased by +{delta} "
+                f"({before_val} -> {after_val}); warmup coverage incomplete."
+            ),
+        )
+
+    return GateCaseResult(
+        case_id=case_id,
+        kind="zero_runtime_recompilations",
+        passed=True,
+        sample_excerpt=f"triton_recompilations delta=0 ({before_val} -> {after_val})",
+    )
+
+
+def check_kv_checksum_parity(
+    reference_checksums: Mapping[str, str],
+    restored_checksums: Mapping[str, str],
+    *,
+    required_keys: Sequence[str] | None = None,
+    allow_extra_keys: bool = False,
+    case_id: str = "kv_checksum_parity",
+) -> GateCaseResult:
+    """Deterministic integrity gate for KV + Mamba/GDN recurrent state checksum parity."""
+    if not reference_checksums:
+        return GateCaseResult(
+            case_id=case_id,
+            kind="kv_checksum_parity",
+            passed=False,
+            reason="KV_CHECKSUM_EMPTY: reference_checksums is empty; cannot verify parity.",
+        )
+
+    issues: list[str] = []
+    if required_keys:
+        missing_req = sorted(k for k in required_keys if k not in reference_checksums)
+        if missing_req:
+            issues.append(f"required keys absent from reference: {', '.join(missing_req[:10])}")
+
+    invalid_ref = sorted(
+        k for k, v in reference_checksums.items() if not isinstance(v, str) or not v.strip()
+    )
+    if invalid_ref:
+        issues.append(f"invalid reference checksum(s): {', '.join(invalid_ref[:10])}")
+
+    ref_keys = set(reference_checksums.keys())
+    rest_keys = set(restored_checksums.keys())
+    missing_keys = sorted(ref_keys - rest_keys)
+    if missing_keys:
+        issues.append(
+            f"missing restored key(s) ({len(missing_keys)}): {', '.join(missing_keys[:10])}"
+        )
+
+    if not allow_extra_keys:
+        extra_keys = sorted(rest_keys - ref_keys)
+        if extra_keys:
+            issues.append(
+                f"unexpected restored key(s) ({len(extra_keys)}): {', '.join(extra_keys[:10])}"
+            )
+
+    mismatches: list[str] = []
+    for key in sorted(ref_keys & rest_keys):
+        ref_val = reference_checksums[key]
+        rest_val = restored_checksums[key]
+        if not isinstance(rest_val, str) or not rest_val.strip():
+            mismatches.append(f"{key} (invalid restored checksum)")
+        elif ref_val.strip() != rest_val.strip():
+            mismatches.append(f"{key} (ref={ref_val.strip()[:16]} != restored={rest_val.strip()[:16]})")
+    if mismatches:
+        issues.append(
+            f"KV_CHECKSUM_MISMATCH ({len(mismatches)}/{len(ref_keys)}): {', '.join(mismatches[:8])}"
+        )
+
+    if issues:
+        return GateCaseResult(
+            case_id=case_id,
+            kind="kv_checksum_parity",
+            passed=False,
+            reason="; ".join(issues),
+        )
+
+    return GateCaseResult(
+        case_id=case_id,
+        kind="kv_checksum_parity",
+        passed=True,
+        sample_excerpt=f"verified {len(ref_keys)} state checksum(s)",
+    )
+
+
+def check_health_generate_probe(
+    endpoint: str | OpenAIEndpointClient,
+    *,
+    api_key: str | None = None,
+    timeout_s: float = 15.0,
+    path: str = "/health_generate",
+    case_id: str = "health_generate_probe",
+) -> GateCaseResult:
+    """Optional pure-HTTP probe checking /health_generate for live generation liveness."""
+    if isinstance(endpoint, OpenAIEndpointClient):
+        base_url = endpoint.base_url.rstrip("/")
+        token = api_key if api_key is not None else endpoint.api_key
+    else:
+        base_url = str(endpoint).rstrip("/")
+        token = api_key
+
+    norm_path = path if path.startswith("/") else f"/{path}"
+    url = f"{base_url}{norm_path}"
+    headers: dict[str, str] = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    t0 = time.perf_counter()
+
+    def _do_req(method: str) -> tuple[int, str]:
+        req_headers = dict(headers)
+        data = None
+        if method == "POST":
+            req_headers["Content-Type"] = "application/json"
+            data = b"{}"
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status = getattr(resp, "status", 200)
+            body = resp.read().decode("utf-8", errors="ignore").strip()
+            return status, body
+
+    try:
+        try:
+            status, body = _do_req("GET")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 405:
+                status, body = _do_req("POST")
+            else:
+                raise
+    except urllib.error.HTTPError as exc:
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        detail = sanitize_text(exc.read().decode("utf-8", errors="ignore")[:200])
+        return GateCaseResult(
+            case_id=case_id,
+            kind="health_generate_probe",
+            passed=False,
+            elapsed_s=elapsed_s,
+            reason=f"HEALTH_GENERATE_FAILED: HTTP {exc.code}: {detail}".rstrip(": "),
+        )
+    except Exception as exc:
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        return GateCaseResult(
+            case_id=case_id,
+            kind="health_generate_probe",
+            passed=False,
+            elapsed_s=elapsed_s,
+            reason=f"HEALTH_GENERATE_FAILED: {type(exc).__name__}: {sanitize_text(str(exc))}",
+        )
+
+    elapsed_s = round(time.perf_counter() - t0, 3)
+    if not (200 <= status < 300):
+        return GateCaseResult(
+            case_id=case_id,
+            kind="health_generate_probe",
+            passed=False,
+            elapsed_s=elapsed_s,
+            reason=f"HEALTH_GENERATE_FAILED: HTTP {status}",
+        )
+
+    if body:
+        try:
+            parsed = json.loads(body)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            if parsed.get("ok") is False or parsed.get("healthy") is False:
+                return GateCaseResult(
+                    case_id=case_id,
+                    kind="health_generate_probe",
+                    passed=False,
+                    elapsed_s=elapsed_s,
+                    reason=f"HEALTH_GENERATE_FAILED: payload reported unhealthy ({sanitize_text(body[:180])})",
+                )
+            st_val = str(parsed.get("status") or "").strip().lower()
+            if st_val in {"unhealthy", "error", "fail", "failed", "down"}:
+                return GateCaseResult(
+                    case_id=case_id,
+                    kind="health_generate_probe",
+                    passed=False,
+                    elapsed_s=elapsed_s,
+                    reason=f"HEALTH_GENERATE_FAILED: status={st_val}",
+                )
+
+    return GateCaseResult(
+        case_id=case_id,
+        kind="health_generate_probe",
+        passed=True,
+        elapsed_s=elapsed_s,
+        sample_excerpt=sanitize_text(body[:180]) if body else "ok",
     )
