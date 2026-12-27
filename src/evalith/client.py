@@ -121,6 +121,10 @@ class ChatCompletionResult:
     reported_usage: bool = False
     reported_cache: bool = False
     stream_done: bool = False
+    is_streaming: bool = True
+    usage_only_chunks: int = 0
+    missing_usage: bool = False
+    stream_aborted: bool = False
 
     @property
     def e2el_ms(self) -> float:
@@ -343,6 +347,9 @@ class OpenAIEndpointClient:
                 tpot_ms=0.0,
                 wall_s=wall_s,
                 error=f"HTTP {exc.code}: {detail}",
+                is_streaming=stream,
+                missing_usage=True,
+                stream_aborted=stream,
             )
         except Exception as exc:
             wall_s = time.perf_counter() - t0
@@ -356,6 +363,9 @@ class OpenAIEndpointClient:
                 tpot_ms=0.0,
                 wall_s=wall_s,
                 error=str(exc),
+                is_streaming=stream,
+                missing_usage=True,
+                stream_aborted=stream,
             )
 
     def probe_prompt_tokens(
@@ -400,7 +410,9 @@ class OpenAIEndpointClient:
         wall_s = t_end - t0
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
-        usage = data.get("usage") or {}
+        raw_usage = data.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        missing_usage = not (isinstance(raw_usage, dict) and "completion_tokens" in raw_usage)
         cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
         out_toks = validate_token_count(usage.get("completion_tokens", 0))
         in_toks = validate_token_count(usage.get("prompt_tokens", 0))
@@ -422,6 +434,10 @@ class OpenAIEndpointClient:
             reported_usage=in_toks > 0 and out_toks > 0,
             finish_reason=choice.get("finish_reason") or "",
             tool_calls=msg.get("tool_calls") or [],
+            is_streaming=False,
+            usage_only_chunks=0,
+            missing_usage=missing_usage,
+            stream_aborted=False,
         )
 
     def _execute_streaming(
@@ -439,6 +455,8 @@ class OpenAIEndpointClient:
         prev_usage_out = 0
         cached = 0
         chunk_count = 0
+        usage_only_chunks = 0
+        saw_usage_completion = False
         calls: dict[int, dict] = {}
         finish_reason = ""
         done = reported_cache = False
@@ -456,7 +474,9 @@ class OpenAIEndpointClient:
                 data = json.loads(payload_str)
                 usage = data.get("usage")
                 chunk_usage_delta: int | None = None
-                if usage:
+                if isinstance(usage, dict) and usage:
+                    if "completion_tokens" in usage:
+                        saw_usage_completion = True
                     in_toks = validate_token_count(usage.get("prompt_tokens", in_toks))
                     new_out = validate_token_count(usage.get("completion_tokens", out_toks))
                     if new_out > prev_usage_out:
@@ -468,6 +488,7 @@ class OpenAIEndpointClient:
                         reported_cache = True
                         cached = validate_token_count(c_val)
                 choices = data.get("choices") or []
+                has_content_delta = False
                 if choices:
                     choice0 = choices[0]
                     delta = choice0.get("delta") or {}
@@ -488,6 +509,7 @@ class OpenAIEndpointClient:
                         for key in ("name", "arguments"):
                             call["function"][key] += (part.get("function") or {}).get(key) or ""
                     if c_piece or (not completion and (r_piece or fragments)):
+                        has_content_delta = True
                         now = time.perf_counter()
                         if t_first is None:
                             t_first = now
@@ -507,6 +529,8 @@ class OpenAIEndpointClient:
                             content_parts.append(str(c_piece))
                         if r_piece:
                             reasoning_parts.append(str(r_piece))
+                if isinstance(usage, dict) and usage and not has_content_delta:
+                    usage_only_chunks += 1
 
         t_end = time.perf_counter()
         wall_s = t_end - t0
@@ -522,6 +546,14 @@ class OpenAIEndpointClient:
             completion_tokens=out_toks,
             chunk_token_counts=chunk_token_counts,
         )
+        aborted_finish = finish_reason.strip().lower() in {
+            "abort",
+            "aborted",
+            "error",
+            "cancelled",
+            "canceled",
+        }
+        stream_aborted = (not done) or aborted_finish or not (200 <= status < 300)
         return ChatCompletionResult(
             ok=200 <= status < 300,
             status_code=status,
@@ -543,6 +575,10 @@ class OpenAIEndpointClient:
             reported_cache=reported_cache,
             content="".join(content_parts),
             reasoning_content="".join(reasoning_parts),
+            is_streaming=True,
+            usage_only_chunks=usage_only_chunks,
+            missing_usage=not saw_usage_completion,
+            stream_aborted=stream_aborted,
         )
 
 

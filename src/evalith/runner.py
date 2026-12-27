@@ -221,11 +221,24 @@ def compute_goodput_summary(
     wall_s: float,
     slo: SloSpec,
 ) -> GoodputSummary:
-    """Evaluate request-level joint SLO Goodput: ok AND all configured SLOs satisfied / wall_s.
+    """Evaluate request-level joint SLO Goodput aligned 1:1 with Nebula semantics.
 
-    SSE gap checks support both per-request P99 (``slo.sse_gap_p99_ms``) and per-request max
-    (``slo.sse_gap_max_ms``, matching Nebula ``max_sse_chunk_gap``); single-token and
-    non-streaming responses have empty ``sse_gap_ms`` and therefore do not fail SSE gap SLOs.
+    Never fabricates ``0.0`` ms for missing inter-frame SSE gaps. Handles all 6 timing modes:
+    1. Multi-frame streaming (``sse_chunk_count >= 2`` and ``len(sse_gap_ms) >= 1``):
+       evaluates all configured SLOs normally.
+    2. Single-token single-frame streaming (``completion_tokens == 1``, ``sse_chunk_count == 1``):
+       ``tpot`` and ``sse_gap`` are not applicable (``N/A``); evaluates applicable SLOs
+       (``ttft_ms`` / ``e2el_ms``), or classifies as ``insufficient_evidence`` if none apply.
+    3. Multi-token single SSE chunk (``completion_tokens > 1``, ``sse_chunk_count == 1``):
+       inter-frame gap was not observable; classifies as ``insufficient_evidence`` whenever
+       ``sse_gap_p99_ms`` or ``sse_gap_max_ms`` is configured (never passes).
+    4. Non-streaming (``is_streaming=False`` or ``sse_chunk_count == 0`` with tokens > 0):
+       only ``e2el_ms`` is applicable; any configured streaming-only SLO yields
+       ``insufficient_evidence``.
+    5. Usage-only SSE frame / missing usage / 0 completion tokens:
+       always ``insufficient_evidence``.
+    6. Aborted / failed / incomplete stream (``not ok`` or ``stream_aborted``):
+       always ``failed`` (never passes).
     """
     total_requests = len(results)
     passing = 0
@@ -233,10 +246,72 @@ def compute_goodput_summary(
     tpot_viol = 0
     e2el_viol = 0
     sse_gap_viol = 0
+    insufficient_evidence = 0
+    not_applicable_checks = 0
+
+    sse_slo_configured = slo.sse_gap_p99_ms is not None or slo.sse_gap_max_ms is not None
+    streaming_only_slo = (
+        slo.ttft_ms is not None or slo.tpot_ms is not None or sse_slo_configured
+    )
 
     for r in results:
-        if not r.ok:
+        # Case 6: Aborted / failed / incomplete stream -> always failed.
+        if not r.ok or r.stream_aborted:
             continue
+
+        # Case 5: Usage-only SSE frame, missing usage, or 0 completion tokens -> insufficient_evidence.
+        if (
+            r.completion_tokens <= 0
+            or r.missing_usage
+            or (r.is_streaming and r.sse_chunk_count == 0 and r.usage_only_chunks > 0)
+        ):
+            insufficient_evidence += 1
+            continue
+
+        req_e2el_ms = r.wall_s * 1000.0
+
+        # Case 4: Non-streaming (or 0 content SSE chunks with positive completion_tokens).
+        if not r.is_streaming or r.sse_chunk_count == 0:
+            if slo.e2el_ms is not None and req_e2el_ms > slo.e2el_ms:
+                e2el_viol += 1
+                continue
+            if streaming_only_slo or slo.e2el_ms is None:
+                insufficient_evidence += 1
+                continue
+            passing += 1
+            continue
+
+        # Case 2: Single-token single-frame streaming (tpot & sse_gap are N/A).
+        if r.completion_tokens == 1 and r.sse_chunk_count == 1 and not r.sse_gap_ms:
+            if slo.tpot_ms is not None:
+                not_applicable_checks += 1
+            if slo.sse_gap_p99_ms is not None:
+                not_applicable_checks += 1
+            if slo.sse_gap_max_ms is not None:
+                not_applicable_checks += 1
+
+            applicable_configured = slo.ttft_ms is not None or slo.e2el_ms is not None
+            if not applicable_configured:
+                insufficient_evidence += 1
+                continue
+
+            req_ok = True
+            if slo.ttft_ms is not None and r.ttft_ms > slo.ttft_ms:
+                ttft_viol += 1
+                req_ok = False
+            if slo.e2el_ms is not None and req_e2el_ms > slo.e2el_ms:
+                e2el_viol += 1
+                req_ok = False
+            if req_ok:
+                passing += 1
+            continue
+
+        # Case 3: Multi-token single SSE chunk (inter-frame gap unobservable despite >1 token)
+        # or Case 1: Multi-frame streaming (sse_chunk_count >= 2 and len(sse_gap_ms) >= 1).
+        if not slo.is_configured():
+            insufficient_evidence += 1
+            continue
+
         req_ok = True
         if slo.ttft_ms is not None and r.ttft_ms > slo.ttft_ms:
             ttft_viol += 1
@@ -244,19 +319,31 @@ def compute_goodput_summary(
         if slo.tpot_ms is not None and r.tpot_ms > slo.tpot_ms:
             tpot_viol += 1
             req_ok = False
-        req_e2el_ms = r.wall_s * 1000.0
         if slo.e2el_ms is not None and req_e2el_ms > slo.e2el_ms:
             e2el_viol += 1
             req_ok = False
-        req_sse_gap_p99 = percentile(list(r.sse_gap_ms), 99.0) if r.sse_gap_ms else 0.0
-        req_sse_gap_max = max(r.sse_gap_ms) if r.sse_gap_ms else 0.0
-        sse_bad = (
-            (slo.sse_gap_p99_ms is not None and req_sse_gap_p99 > slo.sse_gap_p99_ms)
-            or (slo.sse_gap_max_ms is not None and req_sse_gap_max > slo.sse_gap_max_ms)
-        )
-        if sse_bad:
-            sse_gap_viol += 1
-            req_ok = False
+
+        req_sse_gap_p99 = percentile(list(r.sse_gap_ms), 99.0) if r.sse_gap_ms else None
+        req_sse_gap_max = max(r.sse_gap_ms) if r.sse_gap_ms else None
+
+        if sse_slo_configured:
+            if (
+                r.sse_chunk_count < 2
+                or req_sse_gap_p99 is None
+                or req_sse_gap_max is None
+            ):
+                # Multi-token single chunk or missing gaps: NEVER default to 0.0ms / pass.
+                if req_ok:
+                    insufficient_evidence += 1
+                continue
+            sse_bad = (
+                (slo.sse_gap_p99_ms is not None and req_sse_gap_p99 > slo.sse_gap_p99_ms)
+                or (slo.sse_gap_max_ms is not None and req_sse_gap_max > slo.sse_gap_max_ms)
+            )
+            if sse_bad:
+                sse_gap_viol += 1
+                req_ok = False
+
         if req_ok:
             passing += 1
 
@@ -271,6 +358,8 @@ def compute_goodput_summary(
         tpot_violations=tpot_viol,
         e2el_violations=e2el_viol,
         sse_gap_violations=sse_gap_viol,
+        insufficient_evidence_requests=insufficient_evidence,
+        not_applicable_checks=not_applicable_checks,
         slo_spec=slo,
     )
 
@@ -286,6 +375,10 @@ def aggregate_goodput_summaries(scenarios: Sequence[ScenarioMetrics]) -> Goodput
     tpot_v = sum(sc.goodput.tpot_violations for sc in with_gp if sc.goodput is not None)
     e2el_v = sum(sc.goodput.e2el_violations for sc in with_gp if sc.goodput is not None)
     sse_v = sum(sc.goodput.sse_gap_violations for sc in with_gp if sc.goodput is not None)
+    insuff_v = sum(
+        sc.goodput.insufficient_evidence_requests for sc in with_gp if sc.goodput is not None
+    )
+    na_v = sum(sc.goodput.not_applicable_checks for sc in with_gp if sc.goodput is not None)
     total_wall = sum(sc.wall_s for sc in with_gp)
     specs = [sc.goodput.slo_spec for sc in with_gp if sc.goodput is not None and sc.goodput.slo_spec is not None]
     shared_spec = specs[0] if specs and all(s == specs[0] for s in specs) else None
@@ -298,6 +391,8 @@ def aggregate_goodput_summaries(scenarios: Sequence[ScenarioMetrics]) -> Goodput
         tpot_violations=tpot_v,
         e2el_violations=e2el_v,
         sse_gap_violations=sse_v,
+        insufficient_evidence_requests=insuff_v,
+        not_applicable_checks=na_v,
         slo_spec=shared_spec,
     )
 
@@ -451,9 +546,10 @@ def aggregate_scenario_metrics(
     ]
     eff_stats = compute_effective_concurrency(intervals)
 
+    wall_s_stored = round(wall_s, 4) if wall_s > 0.0 else 0.0
     active_slo = slo or spec.slo
     goodput = (
-        compute_goodput_summary(results, wall_s, active_slo)
+        compute_goodput_summary(results, wall_s_stored if wall_s_stored > 0.0 else wall_s, active_slo)
         if active_slo is not None and active_slo.is_configured()
         else None
     )
@@ -475,13 +571,14 @@ def aggregate_scenario_metrics(
         tpot_p99_ms=round(percentile(tpots, 99.0), 2),
         itl_p99_ms=round(percentile(all_itls, 99.0), 2),
         output_tps=round(tot_out / wall_s, 1),
-        wall_s=round(wall_s, 2),
+        wall_s=wall_s_stored,
         completion_rate=round(n_ok / n_total, 4) if n_total else 0.0,
         prompt_tokens=spec.input_tokens,
         output_tokens=spec.output_tokens,
         concurrency=spec.concurrency,
         prefix_hit_ratio=spec.prefix_hit_ratio,
         scenario_name=spec.title,
+        weight=spec.weight,
         e2el_mean_ms=round(sum(e2els) / n_ok, 1) if n_ok else None,
         e2el_p99_ms=round(percentile(e2els, 99.0), 1) if e2els else None,
         sse_gap_p50_ms=round(percentile(all_sse_gaps, 50.0), 2) if all_sse_gaps else None,
@@ -626,6 +723,8 @@ def run_suite_with_gates(
             evalith_version=evalith_version,
             run_id=run_id,
             suite_id=suite.suite_id,
+            suite_digest=suite.compute_digest(),
+            protocol_version=suite.protocol_version,
             fingerprint=resolved_fp,
             render_fingerprint=render_fp,
             gates=gate_res,
@@ -671,6 +770,8 @@ def run_suite_with_gates(
         evalith_version=evalith_version,
         run_id=run_id,
         suite_id=suite.suite_id,
+        suite_digest=suite.compute_digest(),
+        protocol_version=suite.protocol_version,
         fingerprint=resolved_fp,
         render_fingerprint=render_fp,
         gates=gate_res,

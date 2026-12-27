@@ -74,9 +74,19 @@ def _mk_result(
     completion_tokens: int = 32,
     itl_ms: list[float] | None = None,
     sse_gap_ms: list[float] | None = None,
+    sse_chunk_count: int | None = None,
     first_token_ts: float | None = None,
     last_token_ts: float | None = None,
+    is_streaming: bool = True,
+    usage_only_chunks: int = 0,
+    missing_usage: bool = False,
+    stream_aborted: bool = False,
 ) -> ChatCompletionResult:
+    resolved_chunks = (
+        sse_chunk_count
+        if sse_chunk_count is not None
+        else (len(sse_gap_ms) + 1 if sse_gap_ms is not None else 3)
+    )
     return ChatCompletionResult(
         ok=ok,
         status_code=200 if ok else 500,
@@ -87,10 +97,14 @@ def _mk_result(
         tpot_ms=tpot_ms,
         itl_ms=itl_ms if itl_ms is not None else [15.0, 15.0],
         sse_gap_ms=sse_gap_ms if sse_gap_ms is not None else [15.0, 15.0],
-        sse_chunk_count=len(sse_gap_ms) + 1 if sse_gap_ms is not None else 3,
+        sse_chunk_count=resolved_chunks,
         wall_s=wall_s,
         first_token_ts=first_token_ts,
         last_token_ts=last_token_ts,
+        is_streaming=is_streaming,
+        usage_only_chunks=usage_only_chunks,
+        missing_usage=missing_usage,
+        stream_aborted=stream_aborted,
     )
 
 
@@ -101,6 +115,9 @@ def _mk_scenario(
     ttft: float = 500.0,
     tpot: float = 20.0,
     itl_p99: float = 35.0,
+    num_requests: int = 8,
+    completed_requests: int | None = None,
+    wall_s: float = 10.0,
     sse_gap_p99: float | None = None,
     sse_gap_max: float | None = None,
     goodput: GoodputSummary | None = None,
@@ -113,12 +130,14 @@ def _mk_scenario(
     concurrency: int | None = None,
     prefix_hit_ratio: float | None = None,
     scenario_name: str | None = None,
+    weight: float | None = None,
 ) -> ScenarioMetrics:
+    comp_req = completed_requests if completed_requests is not None else num_requests
     return ScenarioMetrics(
         scenario_id=sid,
         title=f"Scenario {sid}",
-        num_requests=8,
-        completed_requests=8,
+        num_requests=num_requests,
+        completed_requests=comp_req,
         avg_input_tokens=1024.0,
         avg_cached_tokens=0.0,
         total_output_tokens=2048,
@@ -131,13 +150,14 @@ def _mk_scenario(
         tpot_p99_ms=tpot,
         itl_p99_ms=itl_p99,
         output_tps=tps,
-        wall_s=10.0,
-        completion_rate=1.0,
+        wall_s=wall_s,
+        completion_rate=round(comp_req / num_requests, 4) if num_requests > 0 else 0.0,
         prompt_tokens=prompt_tokens,
         output_tokens=output_tokens,
         concurrency=concurrency,
         prefix_hit_ratio=prefix_hit_ratio,
         scenario_name=scenario_name,
+        weight=weight,
         sse_gap_p99_ms=sse_gap_p99,
         sse_gap_max_ms=sse_gap_max,
         goodput=goodput,
@@ -152,13 +172,18 @@ def _mk_receipt(
     version: str,
     scenarios: list[ScenarioMetrics],
     *,
+    suite_id: str = "test_suite",
+    suite_digest: str | None = None,
+    protocol_version: str | None = None,
     render_fingerprint: str | None = None,
     goodput: GoodputSummary | None = None,
     gate_ok: bool = True,
 ) -> ReceiptV1:
     return ReceiptV1(
         run_id=f"run-{version}",
-        suite_id="test_suite",
+        suite_id=suite_id,
+        suite_digest=suite_digest,
+        protocol_version=protocol_version,
         fingerprint=EngineFingerprint(
             engine="xengine",
             version=version,
@@ -309,15 +334,23 @@ def test_goodput_comparison_regression_and_legacy_receipt_compat() -> None:
         ttft_violations=2,
     )
 
-    inc = _mk_receipt("v1", [_mk_scenario("s1", tps=200.0, goodput=inc_gp)])
-    cand_win = _mk_receipt("v2", [_mk_scenario("s1", tps=220.0, goodput=cand_gp_win)])
+    inc = _mk_receipt(
+        "v1", [_mk_scenario("s1", tps=200.0, num_requests=10, wall_s=5.0, goodput=inc_gp)]
+    )
+    cand_win = _mk_receipt(
+        "v2",
+        [_mk_scenario("s1", tps=220.0, num_requests=10, wall_s=round(10 / 2.4, 4), goodput=cand_gp_win)],
+    )
     v_win = evaluate_verdict(cand_win, incumbent=inc)
     assert v_win.status == VerdictStatus.ACCEPTED
     assert v_win.weighted_goodput_gain_pct == 20.0
     assert v_win.deltas[0].vs_incumbent_goodput_qps_pct == 20.0
 
     # Candidate improved raw TPS (+10%) but regressed joint SLO Goodput (-25%) -> REJECTED!
-    cand_reg = _mk_receipt("v2-reg", [_mk_scenario("s1", tps=220.0, goodput=cand_gp_reg)])
+    cand_reg = _mk_receipt(
+        "v2-reg",
+        [_mk_scenario("s1", tps=220.0, num_requests=10, wall_s=round(8 / 1.5, 4), goodput=cand_gp_reg)],
+    )
     v_reg = evaluate_verdict(cand_reg, incumbent=inc)
     assert v_reg.status == VerdictStatus.REJECTED
     assert any("Goodput QPS regressed" in r for r in v_reg.reasons)
@@ -1033,13 +1066,13 @@ def test_finding_02_slo_contract_mismatch_blocks_auto_promotion() -> None:
     )
     inc = _mk_receipt(
         "v1",
-        [_mk_scenario("s1", tps=200.0, goodput=inc_gp, prompt_tokens=1024, output_tokens=256, concurrency=8, prefix_hit_ratio=0.0, scenario_name="Scenario s1")],
+        [_mk_scenario("s1", tps=200.0, wall_s=4.0, goodput=inc_gp, prompt_tokens=1024, output_tokens=256, concurrency=8, prefix_hit_ratio=0.0, scenario_name="Scenario s1")],
         render_fingerprint=rf1,
         goodput=inc_gp,
     )
     cand_relaxed = _mk_receipt(
         "v2",
-        [_mk_scenario("s1", tps=220.0, goodput=cand_gp_relaxed, prompt_tokens=1024, output_tokens=256, concurrency=8, prefix_hit_ratio=0.0, scenario_name="Scenario s1")],
+        [_mk_scenario("s1", tps=220.0, wall_s=round(8 / 2.2, 4), goodput=cand_gp_relaxed, prompt_tokens=1024, output_tokens=256, concurrency=8, prefix_hit_ratio=0.0, scenario_name="Scenario s1")],
         render_fingerprint=rf1,
         goodput=cand_gp_relaxed,
     )
@@ -1109,7 +1142,7 @@ def test_finding_02_slo_contract_mismatch_blocks_auto_promotion() -> None:
     # Control test: identical 50ms TTFT SLO & workload geometry promotes normally!
     cand_ctrl = _mk_receipt(
         "v2",
-        [_mk_scenario("s1", tps=220.0, goodput=cand_gp_same, prompt_tokens=1024, output_tokens=256, concurrency=8, prefix_hit_ratio=0.0, scenario_name="Scenario s1")],
+        [_mk_scenario("s1", tps=220.0, wall_s=round(8 / 2.2, 4), goodput=cand_gp_same, prompt_tokens=1024, output_tokens=256, concurrency=8, prefix_hit_ratio=0.0, scenario_name="Scenario s1")],
         render_fingerprint=rf1,
         goodput=cand_gp_same,
     )
@@ -1692,10 +1725,11 @@ def test_finding_11_nebula_golden_timestamped_stream_fixture() -> None:
     )
     assert r_multi_chunk.sse_gap_max_ms == pytest.approx(80.0)
 
-    # Non-streaming response: no SSE gaps, evaluated on TTFT/TPOT/E2EL
+    # Non-streaming response: under streaming-only nebula_slo (TTFT/TPOT/SSE gap, no E2EL),
+    # non-streaming requests yield insufficient_evidence rather than falsely passing (R22).
     r_non_stream = _mk_result(
         ok=True, ttft_ms=400.0, tpot_ms=25.0, wall_s=0.40, completion_tokens=16,
-        sse_gap_ms=[], itl_ms=[],
+        sse_gap_ms=[], itl_ms=[], sse_chunk_count=0, is_streaming=False,
     )
 
     gp_modes = compute_goodput_summary(
@@ -1704,8 +1738,10 @@ def test_finding_11_nebula_golden_timestamped_stream_fixture() -> None:
         slo=nebula_slo,
     )
     assert gp_modes.total_requests == 4
-    assert gp_modes.slo_passing_requests == 3
-    assert gp_modes.slo_pass_rate == pytest.approx(0.75)
+    assert gp_modes.slo_passing_requests == 2
+    assert gp_modes.insufficient_evidence_requests == 1
+    assert gp_modes.not_applicable_checks == 3  # tpot + sse_gap_p99 + sse_gap_max N/A on 1-token
+    assert gp_modes.slo_pass_rate == pytest.approx(0.5)
     assert gp_modes.ttft_violations == 0
     assert gp_modes.tpot_violations == 0
     assert gp_modes.sse_gap_violations == 0
@@ -1772,3 +1808,713 @@ def test_finding_14_dual_concurrency_overlap_warn_vs_reject() -> None:
     )
     assert v_strict.status == VerdictStatus.REJECTED
     assert any("CONCURRENCY_OVERLAP_MISMATCH" in r for r in v_strict.reasons)
+
+
+# ---------------------------------------------------------------------------
+# 6. Issue #221 Round-2 Regression Suites: R15, R16, R17, R22
+# ---------------------------------------------------------------------------
+
+
+def _mk_strict_scenario(
+    sid: str,
+    *,
+    tps: float = 200.0,
+    num_requests: int = 8,
+    completed_requests: int | None = None,
+    wall_s: float = 10.0,
+    slo: SloSpec | None = None,
+    slo_passing_requests: int | None = None,
+    goodput_qps: float | None = None,
+    prompt_tokens: int = 1024,
+    output_tokens: int = 256,
+    concurrency: int = 8,
+    prefix_hit_ratio: float = 0.0,
+    weight: float = 1.0,
+) -> ScenarioMetrics:
+    eff_slo = slo or SloSpec(ttft_ms=1000.0)
+    comp = completed_requests if completed_requests is not None else num_requests
+    passing = slo_passing_requests if slo_passing_requests is not None else comp
+    qps = (
+        goodput_qps
+        if goodput_qps is not None
+        else (round(passing / wall_s, 4) if wall_s > 0.0 else 0.0)
+    )
+    gp = GoodputSummary(
+        goodput_qps=qps,
+        slo_pass_rate=round(passing / num_requests, 4) if num_requests > 0 else 0.0,
+        total_requests=num_requests,
+        slo_passing_requests=passing,
+        slo_spec=eff_slo,
+    )
+    return _mk_scenario(
+        sid,
+        tps=tps,
+        num_requests=num_requests,
+        completed_requests=comp,
+        wall_s=wall_s,
+        goodput=gp,
+        prompt_tokens=prompt_tokens,
+        output_tokens=output_tokens,
+        concurrency=concurrency,
+        prefix_hit_ratio=prefix_hit_ratio,
+        scenario_name=f"Scenario {sid}",
+        weight=weight,
+    )
+
+
+def test_r15_scenario_set_sample_count_and_weight_integrity() -> None:
+    """R15: missing, duplicate, undeclared scenarios, dropped samples, or weight drift -> REJECTED."""
+    rf1 = "rf1:r15-integrity"
+    slo = SloSpec(ttft_ms=1000.0)
+    strict_pol = RegressionPolicy(strict_evidence=True, min_slo_pass_rate=0.99)
+
+    trusted_suite = SuiteSpec(
+        suite_id="base",
+        protocol_version="proto.v1",
+        slo=slo,
+        scenarios=[
+            ScenarioSpec(
+                scenario_id="s1",
+                title="Scenario s1",
+                input_tokens=1024,
+                output_tokens=256,
+                concurrency=8,
+                num_requests=8,
+                weight=1.0,
+                slo=slo,
+            ),
+            ScenarioSpec(
+                scenario_id="s2",
+                title="Scenario s2",
+                input_tokens=1024,
+                output_tokens=256,
+                concurrency=8,
+                num_requests=8,
+                weight=2.0,
+                slo=slo,
+            ),
+        ],
+    )
+    digest = trusted_suite.compute_digest()
+
+    inc_s1 = _mk_strict_scenario("s1", tps=200.0, wall_s=10.0, slo=slo, weight=1.0)
+    inc_s2 = _mk_strict_scenario("s2", tps=200.0, wall_s=10.0, slo=slo, weight=2.0)
+    inc_agg = aggregate_goodput_summaries([inc_s1, inc_s2])
+    inc = _mk_receipt(
+        "v1",
+        [inc_s1, inc_s2],
+        suite_id="base",
+        suite_digest=digest,
+        protocol_version="proto.v1",
+        render_fingerprint=rf1,
+        goodput=inc_agg,
+    )
+
+    # Control: identical [s1, s2] with matching counts, weights, and +10% gain -> ACCEPTED
+    cand_s1 = _mk_strict_scenario("s1", tps=220.0, wall_s=9.0909, slo=slo, weight=1.0)
+    cand_s2 = _mk_strict_scenario("s2", tps=220.0, wall_s=9.0909, slo=slo, weight=2.0)
+    cand_ctrl = _mk_receipt(
+        "v2-ctrl",
+        [cand_s1, cand_s2],
+        suite_id="base",
+        suite_digest=digest,
+        protocol_version="proto.v1",
+        render_fingerprint=rf1,
+        goodput=aggregate_goodput_summaries([cand_s1, cand_s2]),
+    )
+    v_ctrl = evaluate_verdict(
+        cand_ctrl, incumbent=inc, policy=strict_pol, trusted_suite=trusted_suite
+    )
+    assert v_ctrl.status == VerdictStatus.ACCEPTED, v_ctrl.reasons
+
+    # 1. Deleting s2 (even with receipt-level summary) -> MISSING_SCENARIO -> REJECTED
+    cand_drop_s2 = _mk_receipt(
+        "v2-drop",
+        [cand_s1],
+        suite_id="base",
+        suite_digest=digest,
+        protocol_version="proto.v1",
+        render_fingerprint=rf1,
+        goodput=aggregate_goodput_summaries([cand_s1]),
+    )
+    v_drop = evaluate_verdict(cand_drop_s2, incumbent=inc, policy=strict_pol)
+    assert v_drop.status == VerdictStatus.REJECTED
+    assert any("MISSING_SCENARIO" in r and "s2" in r for r in v_drop.reasons)
+    assert any(a.code == "MISSING_SCENARIO" and a.scenario_id == "s2" for a in v_drop.telemetry_anomalies)
+
+    # 2. Duplicating s1 ([s1, s1]) -> DUPLICATE_SCENARIO -> REJECTED
+    cand_dup = _mk_receipt(
+        "v2-dup",
+        [cand_s1, cand_s1],
+        suite_id="base",
+        suite_digest=digest,
+        protocol_version="proto.v1",
+        render_fingerprint=rf1,
+        goodput=aggregate_goodput_summaries([cand_s1, cand_s1]),
+    )
+    v_dup = evaluate_verdict(cand_dup, incumbent=inc, policy=strict_pol)
+    assert v_dup.status == VerdictStatus.REJECTED
+    assert any("DUPLICATE_SCENARIO" in r and "s1" in r for r in v_dup.reasons)
+
+    # 3. Adding undeclared s3 in strict mode -> UNDECLARED_SCENARIO -> REJECTED
+    cand_s3 = _mk_strict_scenario("s3", tps=220.0, wall_s=9.0909, slo=slo, weight=1.0)
+    cand_extra = _mk_receipt(
+        "v2-extra",
+        [cand_s1, cand_s2, cand_s3],
+        suite_id="base",
+        suite_digest=digest,
+        protocol_version="proto.v1",
+        render_fingerprint=rf1,
+        goodput=aggregate_goodput_summaries([cand_s1, cand_s2, cand_s3]),
+    )
+    v_extra = evaluate_verdict(
+        cand_extra, incumbent=inc, policy=strict_pol, trusted_suite=trusted_suite
+    )
+    assert v_extra.status == VerdictStatus.REJECTED
+    assert any("UNDECLARED_SCENARIO" in r and "s3" in r for r in v_extra.reasons)
+
+    # 4. Dropping sample count (8 -> 4) -> SCENARIO_SAMPLE_COUNT_MISMATCH -> REJECTED
+    cand_s2_small = _mk_strict_scenario(
+        "s2", tps=220.0, num_requests=4, wall_s=4.5455, slo=slo, weight=2.0
+    )
+    cand_small = _mk_receipt(
+        "v2-small",
+        [cand_s1, cand_s2_small],
+        suite_id="base",
+        suite_digest=digest,
+        protocol_version="proto.v1",
+        render_fingerprint=rf1,
+        goodput=aggregate_goodput_summaries([cand_s1, cand_s2_small]),
+    )
+    v_small = evaluate_verdict(
+        cand_small, incumbent=inc, policy=strict_pol, trusted_suite=trusted_suite
+    )
+    assert v_small.status == VerdictStatus.REJECTED
+    assert any("SCENARIO_SAMPLE_COUNT_MISMATCH" in r and "s2" in r for r in v_small.reasons)
+
+    # 5. Changing scenario weight (2.0 -> 5.0) -> SCENARIO_WEIGHT_MISMATCH -> REJECTED
+    cand_s2_weight = _mk_strict_scenario("s2", tps=220.0, wall_s=9.0909, slo=slo, weight=5.0)
+    cand_weight = _mk_receipt(
+        "v2-weight",
+        [cand_s1, cand_s2_weight],
+        suite_id="base",
+        suite_digest=digest,
+        protocol_version="proto.v1",
+        render_fingerprint=rf1,
+        goodput=aggregate_goodput_summaries([cand_s1, cand_s2_weight]),
+    )
+    v_weight = evaluate_verdict(
+        cand_weight, incumbent=inc, policy=strict_pol, trusted_suite=trusted_suite
+    )
+    assert v_weight.status == VerdictStatus.REJECTED
+    assert any("SCENARIO_WEIGHT_MISMATCH" in r and "s2" in r for r in v_weight.reasons)
+
+    # Also rejecting tampered scenario_weights override against trusted_suite
+    v_override_w = evaluate_verdict(
+        cand_ctrl,
+        incumbent=inc,
+        policy=strict_pol,
+        scenario_weights={"s1": 1.0, "s2": 9.0},
+        trusted_suite=trusted_suite,
+    )
+    assert v_override_w.status == VerdictStatus.REJECTED
+    assert any("SCENARIO_WEIGHT_MISMATCH" in r and "s2" in r for r in v_override_w.reasons)
+
+
+def test_r16_cross_suite_protocol_identity_and_legacy_strict_mode() -> None:
+    """R16: suite_id, protocol/digest/schema, workload contract, and legacy strict mode."""
+    rf1 = "rf1:r16-suite"
+    slo = SloSpec(ttft_ms=1000.0)
+    strict_pol = RegressionPolicy(strict_evidence=True, min_slo_pass_rate=0.99)
+
+    inc_sc = _mk_strict_scenario("s1", tps=200.0, wall_s=10.0, slo=slo)
+    cand_sc = _mk_strict_scenario("s1", tps=220.0, wall_s=9.0909, slo=slo)
+
+    inc_base = _mk_receipt(
+        "v1",
+        [inc_sc],
+        suite_id="base",
+        suite_digest="sha256:aaaa",
+        protocol_version="proto.v1",
+        render_fingerprint=rf1,
+        goodput=inc_sc.goodput,
+    )
+
+    # Control: matching suite_id, digest, protocol, workload geometry -> ACCEPTED
+    cand_same = _mk_receipt(
+        "v2-same",
+        [cand_sc],
+        suite_id="base",
+        suite_digest="sha256:aaaa",
+        protocol_version="proto.v1",
+        render_fingerprint=rf1,
+        goodput=cand_sc.goodput,
+    )
+    v_same = evaluate_verdict(cand_same, incumbent=inc_base, policy=strict_pol)
+    assert v_same.status == VerdictStatus.ACCEPTED, v_same.reasons
+
+    # 1. Cross-suite comparison: suite_id "base" vs "other" -> SUITE_IDENTITY_MISMATCH -> REJECTED
+    cand_other = _mk_receipt(
+        "v2-other",
+        [cand_sc],
+        suite_id="other",
+        suite_digest="sha256:aaaa",
+        protocol_version="proto.v1",
+        render_fingerprint=rf1,
+        goodput=cand_sc.goodput,
+    )
+    v_other = evaluate_verdict(cand_other, incumbent=inc_base, policy=strict_pol)
+    assert v_other.status == VerdictStatus.REJECTED
+    assert any("SUITE_IDENTITY_MISMATCH" in r for r in v_other.reasons)
+    assert any(a.code == "SUITE_IDENTITY_MISMATCH" for a in v_other.telemetry_anomalies)
+    # Also caught directly by check_slo_contract_comparability
+    assert any("suite_id mismatch" in m for m in check_slo_contract_comparability(cand_sc, inc_sc, cand_other, inc_base))
+
+    # 2. Same suite_id with different protocol_version -> SUITE_IDENTITY_MISMATCH -> REJECTED
+    cand_proto = cand_same.model_copy(update={"protocol_version": "proto.v2"})
+    v_proto = evaluate_verdict(cand_proto, incumbent=inc_base, policy=strict_pol)
+    assert v_proto.status == VerdictStatus.REJECTED
+    assert any("SUITE_IDENTITY_MISMATCH" in r and "protocol_version" in r for r in v_proto.reasons)
+
+    # 3. Same suite_id with different suite_digest -> SUITE_IDENTITY_MISMATCH -> REJECTED
+    cand_digest = cand_same.model_copy(update={"suite_digest": "sha256:bbbb"})
+    v_digest = evaluate_verdict(cand_digest, incumbent=inc_base, policy=strict_pol)
+    assert v_digest.status == VerdictStatus.REJECTED
+    assert any("SUITE_IDENTITY_MISMATCH" in r and "suite_digest" in r for r in v_digest.reasons)
+
+    # 4. Same suite_id with different schema_version (via model_copy) -> SUITE_IDENTITY_MISMATCH -> REJECTED
+    cand_schema = cand_same.model_copy(update={"schema_version": "evalith.receipt.v2"})
+    v_schema = evaluate_verdict(cand_schema, incumbent=inc_base, policy=strict_pol)
+    assert v_schema.status == VerdictStatus.REJECTED
+    assert any("SUITE_IDENTITY_MISMATCH" in r and "schema_version" in r for r in v_schema.reasons)
+
+    # 5. Same suite_id with different workload geometry -> SLO_CONTRACT_MISMATCH -> REJECTED
+    cand_diff_geom_sc = _mk_strict_scenario("s1", tps=220.0, wall_s=9.0909, slo=slo, prompt_tokens=2048)
+    cand_diff_geom = _mk_receipt(
+        "v2-geom",
+        [cand_diff_geom_sc],
+        suite_id="base",
+        suite_digest="sha256:aaaa",
+        protocol_version="proto.v1",
+        render_fingerprint=rf1,
+        goodput=cand_diff_geom_sc.goodput,
+    )
+    v_geom = evaluate_verdict(cand_diff_geom, incumbent=inc_base, policy=strict_pol)
+    assert v_geom.status == VerdictStatus.REJECTED
+    assert any("SLO_CONTRACT_MISMATCH" in r and "prompt_tokens" in r for r in v_geom.reasons)
+
+    # 6. Legacy receipt lacking workload geometry deserializes cleanly, but fails under strict mode
+    legacy_json = {
+        "schema_version": "evalith.receipt.v1",
+        "evalith_version": "0.4.0",
+        "run_id": "legacy-r16",
+        "suite_id": "base",
+        "fingerprint": {
+            "engine": "xengine",
+            "version": "v1.0",
+            "model": "Qwen/Qwen3-32B",
+            "hardware": "sm120",
+            "tp_size": 2,
+            "render_fingerprint": rf1,
+        },
+        "gates": {"passed": True, "cases": [], "failed_case_ids": []},
+        "scenarios": [
+            {
+                "scenario_id": "s1",
+                "title": "Scenario s1",
+                "num_requests": 8,
+                "completed_requests": 8,
+                "avg_input_tokens": 1024.0,
+                "avg_cached_tokens": 0.0,
+                "total_output_tokens": 2048,
+                "ttft_mean_ms": 500.0,
+                "ttft_p50_ms": 500.0,
+                "ttft_p90_ms": 500.0,
+                "ttft_p99_ms": 500.0,
+                "tpot_mean_ms": 20.0,
+                "tpot_p90_ms": 20.0,
+                "tpot_p99_ms": 20.0,
+                "itl_p99_ms": 35.0,
+                "output_tps": 200.0,
+                "wall_s": 10.0,
+                "completion_rate": 1.0,
+                "goodput": {
+                    "goodput_qps": 0.8,
+                    "slo_pass_rate": 1.0,
+                    "total_requests": 8,
+                    "slo_passing_requests": 8,
+                    "slo_spec": {"ttft_ms": 1000.0},
+                },
+            }
+        ],
+        "goodput": {
+            "goodput_qps": 0.8,
+            "slo_pass_rate": 1.0,
+            "total_requests": 8,
+            "slo_passing_requests": 8,
+            "slo_spec": {"ttft_ms": 1000.0},
+        },
+    }
+    legacy_rec = ReceiptV1.model_validate(legacy_json)
+    assert legacy_rec.suite_digest is None
+    assert legacy_rec.protocol_version is None
+    assert legacy_rec.scenarios[0].prompt_tokens is None
+    # Under strict_evidence=True, missing workload geometry is rejected with INSUFFICIENT_SUITE_EVIDENCE
+    v_legacy_strict = evaluate_verdict(cand_same, incumbent=legacy_rec, policy=strict_pol)
+    assert v_legacy_strict.status == VerdictStatus.REJECTED
+    assert any("INSUFFICIENT_SUITE_EVIDENCE" in r for r in v_legacy_strict.reasons)
+
+
+def test_r17_goodput_wall_time_scenario_counts_and_receipt_aggregate_consistency() -> None:
+    """R17: fabricated goodput_qps, bad wall_s, mismatched scenario/receipt counts -> REJECTED."""
+    rf1 = "rf1:r17-wall"
+    slo = SloSpec(ttft_ms=1000.0)
+    strict_pol = RegressionPolicy(strict_evidence=True, min_slo_pass_rate=0.99)
+
+    inc_sc = _mk_strict_scenario("s1", tps=200.0, wall_s=10.0, slo=slo)
+    inc = _mk_receipt("v1", [inc_sc], suite_id="base", render_fingerprint=rf1, goodput=inc_sc.goodput)
+
+    # 1. Exact R17 repro: 8 passing reqs, wall_s=9.309s (true QPS ~0.859), fabricated goodput_qps=1000.0
+    cand_fake_qps_sc = _mk_strict_scenario(
+        "s1", tps=220.0, wall_s=round(2048 / 220, 3), slo=slo, goodput_qps=1000.0
+    )
+    cand_fake_qps = _mk_receipt(
+        "v2-fake-qps",
+        [cand_fake_qps_sc],
+        suite_id="base",
+        render_fingerprint=rf1,
+        goodput=cand_fake_qps_sc.goodput,
+    )
+    v_fake = evaluate_verdict(cand_fake_qps, incumbent=inc, policy=strict_pol)
+    assert v_fake.status == VerdictStatus.REJECTED
+    assert any("GOODPUT_WALL_TIME_MISMATCH" in r for r in v_fake.reasons)
+
+    # 2. wall_s <= 0 -> GOODPUT_WALL_TIME_MISMATCH -> REJECTED
+    cand_zero_wall_sc = _mk_strict_scenario("s1", tps=220.0, wall_s=0.0, slo=slo, goodput_qps=0.8)
+    cand_zero_wall = _mk_receipt(
+        "v2-zero-wall",
+        [cand_zero_wall_sc],
+        suite_id="base",
+        render_fingerprint=rf1,
+        goodput=cand_zero_wall_sc.goodput,
+    )
+    v_zero_wall = evaluate_verdict(cand_zero_wall, incumbent=inc, policy=strict_pol)
+    assert v_zero_wall.status == VerdictStatus.REJECTED
+    assert any("GOODPUT_WALL_TIME_MISMATCH" in r for r in v_zero_wall.reasons)
+
+    # 3. goodput.total_requests != scenario.num_requests -> GOODPUT_SCENARIO_COUNT_MISMATCH -> REJECTED
+    gp_6 = GoodputSummary(
+        goodput_qps=round(6 / 9.309, 4),
+        slo_pass_rate=1.0,
+        total_requests=6,
+        slo_passing_requests=6,
+        slo_spec=slo,
+    )
+    cand_cnt_mismatch_sc = _mk_scenario(
+        "s1",
+        tps=220.0,
+        num_requests=8,
+        completed_requests=8,
+        wall_s=9.309,
+        goodput=gp_6,
+        prompt_tokens=1024,
+        output_tokens=256,
+        concurrency=8,
+        prefix_hit_ratio=0.0,
+        weight=1.0,
+    )
+    cand_cnt_mismatch = _mk_receipt(
+        "v2-cnt", [cand_cnt_mismatch_sc], suite_id="base", render_fingerprint=rf1, goodput=gp_6
+    )
+    v_cnt = evaluate_verdict(cand_cnt_mismatch, incumbent=inc)
+    assert v_cnt.status == VerdictStatus.REJECTED
+    assert any("GOODPUT_SCENARIO_COUNT_MISMATCH" in r for r in v_cnt.reasons)
+
+    # 4. goodput.slo_passing_requests > scenario.completed_requests -> GOODPUT_SCENARIO_COUNT_MISMATCH -> REJECTED
+    gp_8_of_8 = GoodputSummary(
+        goodput_qps=round(8 / 9.309, 4),
+        slo_pass_rate=1.0,
+        total_requests=8,
+        slo_passing_requests=8,
+        slo_spec=slo,
+    )
+    cand_more_pass_sc = _mk_scenario(
+        "s1",
+        tps=220.0,
+        num_requests=8,
+        completed_requests=6,
+        wall_s=9.309,
+        goodput=gp_8_of_8,
+        prompt_tokens=1024,
+        output_tokens=256,
+        concurrency=8,
+        prefix_hit_ratio=0.0,
+        weight=1.0,
+    )
+    cand_more_pass = _mk_receipt(
+        "v2-more-pass", [cand_more_pass_sc], suite_id="base", render_fingerprint=rf1, goodput=gp_8_of_8
+    )
+    v_more_pass = evaluate_verdict(cand_more_pass, incumbent=inc)
+    assert v_more_pass.status == VerdictStatus.REJECTED
+    assert any("GOODPUT_SCENARIO_COUNT_MISMATCH" in r for r in v_more_pass.reasons)
+
+    # 5. Receipt-level goodput aggregate contradicts sum of scenario goodputs -> GOODPUT_RECEIPT_AGGREGATE_MISMATCH -> REJECTED
+    inc_s1 = _mk_strict_scenario("s1", tps=200.0, wall_s=10.0, slo=slo)
+    inc_s2 = _mk_strict_scenario("s2", tps=200.0, wall_s=10.0, slo=slo)
+    inc_pair = _mk_receipt(
+        "v1-pair",
+        [inc_s1, inc_s2],
+        suite_id="base",
+        render_fingerprint=rf1,
+        goodput=aggregate_goodput_summaries([inc_s1, inc_s2]),
+    )
+    c_s1 = _mk_strict_scenario("s1", tps=220.0, wall_s=9.309, slo=slo)
+    c_s2 = _mk_strict_scenario("s2", tps=220.0, wall_s=9.309, slo=slo)
+
+    # 5a. Inflated receipt goodput_qps
+    bad_agg_qps = GoodputSummary(
+        goodput_qps=99.0,
+        slo_pass_rate=1.0,
+        total_requests=16,
+        slo_passing_requests=16,
+        slo_spec=slo,
+    )
+    v_bad_agg_qps = evaluate_verdict(
+        _mk_receipt("v2-agg-qps", [c_s1, c_s2], suite_id="base", render_fingerprint=rf1, goodput=bad_agg_qps),
+        incumbent=inc_pair,
+        policy=strict_pol,
+    )
+    assert v_bad_agg_qps.status == VerdictStatus.REJECTED
+    assert any("GOODPUT_RECEIPT_AGGREGATE_MISMATCH" in r for r in v_bad_agg_qps.reasons)
+
+    # 5b. Wrong receipt total_requests/slo_passing_requests (8 instead of 16)
+    bad_agg_cnt = GoodputSummary(
+        goodput_qps=round(8 / 18.618, 4),
+        slo_pass_rate=1.0,
+        total_requests=8,
+        slo_passing_requests=8,
+        slo_spec=slo,
+    )
+    v_bad_agg_cnt = evaluate_verdict(
+        _mk_receipt("v2-agg-cnt", [c_s1, c_s2], suite_id="base", render_fingerprint=rf1, goodput=bad_agg_cnt),
+        incumbent=inc_pair,
+        policy=strict_pol,
+    )
+    assert v_bad_agg_cnt.status == VerdictStatus.REJECTED
+    assert any("GOODPUT_RECEIPT_AGGREGATE_MISMATCH" in r for r in v_bad_agg_cnt.reasons)
+
+    # 6. Control: consistent QPS (within normal rounding), counts, and receipt aggregate -> ACCEPTED
+    cand_good = _mk_receipt(
+        "v2-good",
+        [c_s1, c_s2],
+        suite_id="base",
+        render_fingerprint=rf1,
+        goodput=aggregate_goodput_summaries([c_s1, c_s2]),
+    )
+    v_good = evaluate_verdict(cand_good, incumbent=inc_pair, policy=strict_pol)
+    assert v_good.status == VerdictStatus.ACCEPTED, v_good.reasons
+
+
+def test_r22_unified_sse_gap_not_applicable_vs_insufficient_evidence_all_7_cases() -> None:
+    """R22: exact 6-case / 7-scenario contract aligned 1:1 with Nebula (never default empty gaps to 0ms)."""
+    sse_only_slo = SloSpec(sse_gap_p99_ms=20.0)
+    ttft_and_sse_slo = SloSpec(ttft_ms=500.0, sse_gap_p99_ms=20.0)
+    e2el_only_slo = SloSpec(e2el_ms=1000.0)
+
+    # Case 1: Normal 101-frame stream (100 gaps) -> evaluated normally
+    r_101_ok = _mk_result(
+        ok=True, ttft_ms=100.0, tpot_ms=10.0, wall_s=1.1, completion_tokens=101,
+        sse_gap_ms=[10.0] * 100, itl_ms=[10.0] * 100, sse_chunk_count=101,
+    )
+    gp_101_ok = compute_goodput_summary([r_101_ok], wall_s=1.1, slo=sse_only_slo)
+    assert gp_101_ok.slo_passing_requests == 1
+    assert gp_101_ok.slo_pass_rate == 1.0
+    assert gp_101_ok.insufficient_evidence_requests == 0
+    assert gp_101_ok.sse_gap_violations == 0
+
+    r_101_bad = _mk_result(
+        ok=True, ttft_ms=100.0, tpot_ms=12.0, wall_s=1.3, completion_tokens=101,
+        sse_gap_ms=[10.0] * 98 + [80.0, 80.0], itl_ms=[10.0] * 98 + [80.0, 80.0], sse_chunk_count=101,
+    )
+    gp_101_bad = compute_goodput_summary([r_101_bad], wall_s=1.3, slo=sse_only_slo)
+    assert gp_101_bad.slo_passing_requests == 0
+    assert gp_101_bad.sse_gap_violations == 1
+    assert gp_101_bad.insufficient_evidence_requests == 0
+
+    # Case 2a: Single-token single-frame streaming with SSE-only SLO -> insufficient_evidence (NOT passing!)
+    r_1tok = _mk_result(
+        ok=True, ttft_ms=50.0, tpot_ms=0.0, wall_s=0.05, completion_tokens=1,
+        sse_gap_ms=[], itl_ms=[], sse_chunk_count=1, is_streaming=True,
+    )
+    gp_1tok_sse = compute_goodput_summary([r_1tok], wall_s=0.05, slo=sse_only_slo)
+    assert gp_1tok_sse.slo_passing_requests == 0
+    assert gp_1tok_sse.slo_pass_rate == 0.0
+    assert gp_1tok_sse.insufficient_evidence_requests == 1
+    assert gp_1tok_sse.not_applicable_checks == 1
+    assert gp_1tok_sse.sse_gap_violations == 0
+
+    # Case 2b: Single-token single-frame streaming with TTFT + SSE SLO -> TTFT evaluated, SSE N/A
+    gp_1tok_ttft_ok = compute_goodput_summary([r_1tok], wall_s=0.05, slo=ttft_and_sse_slo)
+    assert gp_1tok_ttft_ok.slo_passing_requests == 1
+    assert gp_1tok_ttft_ok.slo_pass_rate == 1.0
+    assert gp_1tok_ttft_ok.insufficient_evidence_requests == 0
+    assert gp_1tok_ttft_ok.not_applicable_checks == 1
+
+    r_1tok_slow = _mk_result(
+        ok=True, ttft_ms=800.0, tpot_ms=0.0, wall_s=0.8, completion_tokens=1,
+        sse_gap_ms=[], itl_ms=[], sse_chunk_count=1, is_streaming=True,
+    )
+    gp_1tok_ttft_bad = compute_goodput_summary([r_1tok_slow], wall_s=0.8, slo=ttft_and_sse_slo)
+    assert gp_1tok_ttft_bad.slo_passing_requests == 0
+    assert gp_1tok_ttft_bad.ttft_violations == 1
+    assert gp_1tok_ttft_bad.insufficient_evidence_requests == 0
+    assert gp_1tok_ttft_bad.not_applicable_checks == 1
+
+    # Case 3: Multi-token single SSE chunk (10 tokens, 1 chunk, no gaps) -> insufficient_evidence (NEVER pass!)
+    r_10tok_single = _mk_result(
+        ok=True, ttft_ms=50.0, tpot_ms=10.0, wall_s=0.14, completion_tokens=10,
+        sse_gap_ms=[], itl_ms=[], sse_chunk_count=1, is_streaming=True,
+    )
+    for slo_cfg in (sse_only_slo, ttft_and_sse_slo, SloSpec(sse_gap_max_ms=20.0)):
+        gp_10 = compute_goodput_summary([r_10tok_single], wall_s=0.14, slo=slo_cfg)
+        assert gp_10.slo_passing_requests == 0
+        assert gp_10.slo_pass_rate == 0.0
+        assert gp_10.insufficient_evidence_requests == 1
+        assert gp_10.sse_gap_violations == 0
+
+    # Case 4: Non-streaming -> streaming SLOs yield insufficient_evidence; E2EL-only evaluates normally
+    r_non_stream = _mk_result(
+        ok=True, ttft_ms=400.0, tpot_ms=20.0, wall_s=0.40, completion_tokens=16,
+        sse_gap_ms=[], itl_ms=[], sse_chunk_count=0, is_streaming=False,
+    )
+    gp_ns_stream = compute_goodput_summary([r_non_stream], wall_s=0.40, slo=ttft_and_sse_slo)
+    assert gp_ns_stream.slo_passing_requests == 0
+    assert gp_ns_stream.insufficient_evidence_requests == 1
+
+    gp_ns_e2el = compute_goodput_summary([r_non_stream], wall_s=0.40, slo=e2el_only_slo)
+    assert gp_ns_e2el.slo_passing_requests == 1
+    assert gp_ns_e2el.insufficient_evidence_requests == 0
+
+    gp_ns_mixed = compute_goodput_summary(
+        [r_non_stream], wall_s=0.40, slo=SloSpec(ttft_ms=1000.0, e2el_ms=1000.0)
+    )
+    assert gp_ns_mixed.slo_passing_requests == 0
+    assert gp_ns_mixed.insufficient_evidence_requests == 1
+
+    # Case 5: Usage-only SSE frame / 0 completion tokens -> insufficient_evidence
+    r_usage_only = _mk_result(
+        ok=True, ttft_ms=10.0, tpot_ms=0.0, wall_s=0.01, completion_tokens=0,
+        sse_gap_ms=[], itl_ms=[], sse_chunk_count=0, is_streaming=True, usage_only_chunks=1,
+    )
+    gp_usage_only = compute_goodput_summary([r_usage_only], wall_s=0.01, slo=ttft_and_sse_slo)
+    assert gp_usage_only.slo_passing_requests == 0
+    assert gp_usage_only.insufficient_evidence_requests == 1
+
+    # Case 6: Missing usage -> insufficient_evidence
+    r_miss_usage = _mk_result(
+        ok=True, ttft_ms=50.0, tpot_ms=10.0, wall_s=0.2, completion_tokens=10,
+        sse_gap_ms=[10.0] * 9, itl_ms=[10.0] * 9, sse_chunk_count=10, missing_usage=True,
+    )
+    gp_miss_usage = compute_goodput_summary([r_miss_usage], wall_s=0.2, slo=ttft_and_sse_slo)
+    assert gp_miss_usage.slo_passing_requests == 0
+    assert gp_miss_usage.insufficient_evidence_requests == 1
+
+    # Case 7: Aborted / failed stream -> always failed (never passes, not insufficient_evidence)
+    r_aborted = _mk_result(
+        ok=True, ttft_ms=50.0, tpot_ms=10.0, wall_s=0.2, completion_tokens=5,
+        sse_gap_ms=[10.0] * 4, itl_ms=[10.0] * 4, sse_chunk_count=5, stream_aborted=True,
+    )
+    r_failed = _mk_result(ok=False, ttft_ms=0.0, tpot_ms=0.0, wall_s=0.1, completion_tokens=0)
+    gp_abort = compute_goodput_summary([r_aborted, r_failed], wall_s=0.3, slo=ttft_and_sse_slo)
+    assert gp_abort.slo_passing_requests == 0
+    assert gp_abort.insufficient_evidence_requests == 0
+
+    # GoodputSummary validator enforces slo_passing + insufficient_evidence <= total_requests
+    with pytest.raises(ValueError, match="CONTRADICTORY_GOODPUT_COUNTS"):
+        GoodputSummary(
+            goodput_qps=1.0,
+            slo_pass_rate=0.6,
+            total_requests=5,
+            slo_passing_requests=3,
+            insufficient_evidence_requests=3,
+        )
+
+    # Live mock-HTTP client verification for usage-only, missing usage, non-streaming, and aborted SSE
+    mode = {"case": "usage_only"}
+
+    class EdgeSSEHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not req.get("stream", False):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                body = {
+                    "choices": [{"message": {"content": "hello world"}}],
+                    "usage": {"prompt_tokens": 16, "completion_tokens": 4},
+                }
+                self.wfile.write(json.dumps(body).encode())
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            c = mode["case"]
+            if c == "usage_only":
+                self.wfile.write(
+                    f"data: {json.dumps({'choices': [], 'usage': {'prompt_tokens': 16, 'completion_tokens': 0}})}\n\n".encode()
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+            elif c == "missing_usage":
+                for i in range(3):
+                    self.wfile.write(
+                        f"data: {json.dumps({'choices': [{'delta': {'content': f't{i} '}}]})}\n\n".encode()
+                    )
+                self.wfile.write(b"data: [DONE]\n\n")
+            elif c == "aborted_stream":
+                self.wfile.write(
+                    f"data: {json.dumps({'choices': [{'delta': {'content': 'partial '}}]})}\n\n".encode()
+                )
+                self.wfile.write(
+                    f"data: {json.dumps({'choices': [{'delta': {'content': 'cut'}}]})}\n\n".encode()
+                )
+                # Intentionally omit data: [DONE] to simulate mid-stream abort!
+            self.wfile.flush()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), EdgeSSEHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        client = OpenAIEndpointClient(f"http://127.0.0.1:{srv.server_address[1]}", "mock-m")
+
+        # Non-streaming via client
+        ns_res = client.chat_completion("hi", max_tokens=4, stream=False)
+        assert ns_res.ok and ns_res.is_streaming is False and ns_res.sse_chunk_count == 0
+        assert ns_res.missing_usage is False and ns_res.stream_aborted is False
+        assert compute_goodput_summary([ns_res], wall_s=ns_res.wall_s, slo=ttft_and_sse_slo).insufficient_evidence_requests == 1
+        assert compute_goodput_summary([ns_res], wall_s=ns_res.wall_s, slo=e2el_only_slo).slo_passing_requests == 1
+
+        # Usage-only SSE frame via client (sse_chunk_count must stay 0!)
+        mode["case"] = "usage_only"
+        uo_res = client.chat_completion("hi", max_tokens=4, stream=True)
+        assert uo_res.ok and uo_res.is_streaming is True
+        assert uo_res.sse_chunk_count == 0 and uo_res.usage_only_chunks == 1
+        assert compute_goodput_summary([uo_res], wall_s=uo_res.wall_s, slo=ttft_and_sse_slo).insufficient_evidence_requests == 1
+
+        # Missing usage via client
+        mode["case"] = "missing_usage"
+        mu_res = client.chat_completion("hi", max_tokens=4, stream=True)
+        assert mu_res.ok and mu_res.missing_usage is True and mu_res.sse_chunk_count == 3
+        assert compute_goodput_summary([mu_res], wall_s=mu_res.wall_s, slo=ttft_and_sse_slo).insufficient_evidence_requests == 1
+
+        # Aborted stream (no [DONE]) via client
+        mode["case"] = "aborted_stream"
+        ab_res = client.chat_completion("hi", max_tokens=4, stream=True)
+        assert ab_res.stream_aborted is True and ab_res.stream_done is False
+        ab_gp = compute_goodput_summary([ab_res], wall_s=ab_res.wall_s, slo=ttft_and_sse_slo)
+        assert ab_gp.slo_passing_requests == 0 and ab_gp.insufficient_evidence_requests == 0
+    finally:
+        srv.shutdown()

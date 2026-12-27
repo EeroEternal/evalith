@@ -256,7 +256,7 @@ def run_multi_fidelity_funnel(
         probe_scenarios = [s for s in suite.scenarios if s.scenario_id in probe_ids]
         if probe_scenarios:
             probe_suite = SuiteSpec(
-                suite_id=f"{suite.suite_id}_l1_probe",
+                suite_id=suite.suite_id,
                 scenarios=probe_scenarios,
                 cold_jit_ratio_threshold=suite.cold_jit_ratio_threshold,
             )
@@ -284,7 +284,13 @@ def run_multi_fidelity_funnel(
                 min_weighted_tps_gain_pct=l1_min_tps_gain_pct,
                 min_completion_rate=pol.min_completion_rate,
             )
-            l1_verdict = evaluate_verdict(probe_receipt, incumbent=incumbent, policy=l1_policy)
+            inc_probe_scenarios = [s for s in incumbent.scenarios if s.scenario_id in probe_ids]
+            inc_probe = (
+                incumbent.model_copy(update={"scenarios": inc_probe_scenarios, "goodput": None})
+                if inc_probe_scenarios
+                else incumbent
+            )
+            l1_verdict = evaluate_verdict(probe_receipt, incumbent=inc_probe, policy=l1_policy)
             if l1_verdict.status == VerdictStatus.REJECTED:
                 return FunnelResultV1(
                     stopped_stage="L1",

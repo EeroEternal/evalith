@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from datetime import datetime, timezone
 from enum import Enum
@@ -127,6 +129,23 @@ def validate_goodput_summary(gp: GoodputSummary) -> list[str]:
     if not math.isfinite(gp.slo_pass_rate) or not (0.0 <= gp.slo_pass_rate <= 1.0):
         issues.append(f"slo_pass_rate={gp.slo_pass_rate!r} must be finite and in [0, 1]")
 
+    if gp.insufficient_evidence_requests < 0:
+        issues.append(f"insufficient_evidence_requests={gp.insufficient_evidence_requests} < 0")
+    if gp.not_applicable_checks < 0:
+        issues.append(f"not_applicable_checks={gp.not_applicable_checks} < 0")
+    if gp.total_requests >= 0 and gp.insufficient_evidence_requests > gp.total_requests:
+        issues.append(
+            f"insufficient_evidence_requests={gp.insufficient_evidence_requests} "
+            f"> total_requests={gp.total_requests}"
+        )
+    if gp.total_requests >= 0 and gp.slo_passing_requests >= 0 and gp.insufficient_evidence_requests >= 0:
+        if gp.slo_passing_requests + gp.insufficient_evidence_requests > gp.total_requests:
+            issues.append(
+                f"slo_passing_requests ({gp.slo_passing_requests}) + "
+                f"insufficient_evidence_requests ({gp.insufficient_evidence_requests}) "
+                f"> total_requests ({gp.total_requests})"
+            )
+
     viol_fields = (
         ("ttft_violations", gp.ttft_violations),
         ("tpot_violations", gp.tpot_violations),
@@ -146,6 +165,16 @@ def validate_goodput_summary(gp: GoodputSummary) -> list[str]:
         if gp.slo_passing_requests + max_viol > gp.total_requests:
             issues.append(
                 f"slo_passing_requests ({gp.slo_passing_requests}) + max_violation ({max_viol}) "
+                f"> total_requests ({gp.total_requests})"
+            )
+        if (
+            gp.insufficient_evidence_requests >= 0
+            and gp.slo_passing_requests + max_viol + gp.insufficient_evidence_requests
+            > gp.total_requests
+        ):
+            issues.append(
+                f"slo_passing_requests ({gp.slo_passing_requests}) + max_violation ({max_viol}) + "
+                f"insufficient_evidence_requests ({gp.insufficient_evidence_requests}) "
                 f"> total_requests ({gp.total_requests})"
             )
 
@@ -176,6 +205,8 @@ class GoodputSummary(BaseModel):
     tpot_violations: int = Field(default=0, ge=0)
     e2el_violations: int = Field(default=0, ge=0)
     sse_gap_violations: int = Field(default=0, ge=0)
+    insufficient_evidence_requests: int = Field(default=0, ge=0)
+    not_applicable_checks: int = Field(default=0, ge=0)
     slo_spec: SloSpec | None = None
 
     @model_validator(mode="after")
@@ -295,12 +326,43 @@ class SuiteSpec(BaseModel):
 
     suite_id: str = Field(min_length=1)
     description: str = ""
+    protocol_version: str | None = None
     gates: list[GateCaseSpec] = Field(default_factory=list)
     gate_config: GateConfig | None = None
     scenarios: list[ScenarioSpec] = Field(default_factory=list)
     slo: SloSpec | None = None
     agent_trace: AgentTraceSloSpec | None = None
     cold_jit_ratio_threshold: float = Field(default=1.25, gt=1.0)
+
+    def compute_digest(self) -> str:
+        """Deterministic SHA-256 digest of the declarative suite measurement contract."""
+        payload = {
+            "suite_id": self.suite_id,
+            "protocol_version": self.protocol_version,
+            "slo": self.slo.model_dump(exclude_none=True) if self.slo is not None else None,
+            "scenarios": [
+                {
+                    "scenario_id": s.scenario_id,
+                    "input_tokens": s.input_tokens,
+                    "output_tokens": s.output_tokens,
+                    "prefix_hit_ratio": s.prefix_hit_ratio,
+                    "concurrency": s.concurrency,
+                    "num_requests": s.num_requests,
+                    "arrival_rate_rps": s.arrival_rate_rps,
+                    "weight": s.weight,
+                    "ignore_eos": s.ignore_eos,
+                    "slo": s.slo.model_dump(exclude_none=True) if s.slo is not None else None,
+                }
+                for s in self.scenarios
+            ],
+            "agent_trace": (
+                self.agent_trace.model_dump(exclude_none=True)
+                if self.agent_trace is not None
+                else None
+            ),
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return f"sha256:{hashlib.sha256(raw).hexdigest()}"
 
 
 class ScenarioMetrics(BaseModel):
@@ -345,6 +407,7 @@ class ScenarioMetrics(BaseModel):
     concurrency: int | None = None
     prefix_hit_ratio: float | None = None
     scenario_name: str | None = None
+    weight: float | None = Field(default=None, gt=0.0)
     e2el_mean_ms: float | None = None
     e2el_p99_ms: float | None = None
     sse_gap_p50_ms: float | None = None
@@ -394,6 +457,16 @@ class TelemetryAnomaly(BaseModel):
         "ZERO_OUTPUT_TOKENS",
         "CONCURRENCY_OVERLAP_MISMATCH",
         "SLO_CONTRACT_MISMATCH",
+        "MISSING_SCENARIO",
+        "DUPLICATE_SCENARIO",
+        "UNDECLARED_SCENARIO",
+        "SCENARIO_SAMPLE_COUNT_MISMATCH",
+        "SCENARIO_WEIGHT_MISMATCH",
+        "SUITE_IDENTITY_MISMATCH",
+        "INSUFFICIENT_SUITE_EVIDENCE",
+        "GOODPUT_WALL_TIME_MISMATCH",
+        "GOODPUT_SCENARIO_COUNT_MISMATCH",
+        "GOODPUT_RECEIPT_AGGREGATE_MISMATCH",
     ]
     message: str
     source: Literal["candidate", "incumbent", "competitor", "comparison"] = "candidate"
@@ -473,6 +546,8 @@ class ReceiptV1(BaseModel):
         default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
     )
     suite_id: str
+    suite_digest: str | None = None
+    protocol_version: str | None = None
     receipt_kind: Literal["certification", "measurement", "diagnostic"] = "certification"
     certification_eligible: bool = True
     certification_block_reasons: list[str] = Field(default_factory=list)

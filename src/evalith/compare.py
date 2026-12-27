@@ -17,7 +17,9 @@ from evalith.schema import (
     RegressionPolicy,
     ScenarioDelta,
     ScenarioMetrics,
+    ScenarioSpec,
     SloSpec,
+    SuiteSpec,
     TelemetryAnomaly,
     VerdictStatus,
     validate_goodput_summary,
@@ -280,6 +282,32 @@ def check_slo_contract_comparability(
             f"!= incumbent={inc_receipt.schema_version!r}"
         )
 
+    if cand_receipt.suite_id != inc_receipt.suite_id:
+        mismatches.append(
+            f"suite_id mismatch: candidate={cand_receipt.suite_id!r} "
+            f"!= incumbent={inc_receipt.suite_id!r}"
+        )
+
+    if (
+        cand_receipt.suite_digest is not None
+        and inc_receipt.suite_digest is not None
+        and cand_receipt.suite_digest != inc_receipt.suite_digest
+    ):
+        mismatches.append(
+            f"suite_digest mismatch: candidate={cand_receipt.suite_digest!r} "
+            f"!= incumbent={inc_receipt.suite_digest!r}"
+        )
+
+    if (
+        cand_receipt.protocol_version is not None
+        and inc_receipt.protocol_version is not None
+        and cand_receipt.protocol_version != inc_receipt.protocol_version
+    ):
+        mismatches.append(
+            f"protocol_version mismatch: candidate={cand_receipt.protocol_version!r} "
+            f"!= incumbent={inc_receipt.protocol_version!r}"
+        )
+
     cand_slo = _effective_slo_spec(cand_scenario, cand_receipt)
     inc_slo = _effective_slo_spec(inc_scenario, inc_receipt)
     if (cand_slo is None) != (inc_slo is None):
@@ -334,6 +362,16 @@ def check_slo_contract_comparability(
             mismatches.append(
                 f"workload prefix_hit_ratio mismatch: candidate={c_phr} != incumbent={i_phr}"
             )
+        c_w = cand_scenario.weight
+        i_w = inc_scenario.weight
+        if (
+            c_w is not None
+            and i_w is not None
+            and not math.isclose(c_w, i_w, rel_tol=1e-6, abs_tol=1e-6)
+        ):
+            mismatches.append(
+                f"workload weight mismatch: candidate={c_w} != incumbent={i_w}"
+            )
 
     if (
         cand_scenario is None
@@ -352,6 +390,18 @@ def check_slo_contract_comparability(
                 )
 
     return mismatches
+
+
+def _find_duplicate_scenario_ids(
+    scenarios: Sequence[ScenarioMetrics | ScenarioSpec],
+) -> list[str]:
+    seen: set[str] = set()
+    dups: set[str] = set()
+    for sc in scenarios:
+        if sc.scenario_id in seen:
+            dups.add(sc.scenario_id)
+        seen.add(sc.scenario_id)
+    return sorted(dups)
 
 
 def _check_goodput_validity(
@@ -376,6 +426,207 @@ def _check_goodput_validity(
     return invalid
 
 
+def _check_scenario_goodput_consistency(
+    sc: ScenarioMetrics,
+    label: str,
+    reasons: list[str],
+    warnings: list[str],
+    anomalies: list[TelemetryAnomaly],
+) -> bool:
+    """Cross-check ScenarioMetrics wall_s and request counts against its GoodputSummary."""
+    gp = sc.goodput
+    if gp is None:
+        return False
+    invalid = False
+
+    if sc.num_requests < 0 or sc.completed_requests < 0 or sc.completed_requests > sc.num_requests:
+        msg = (
+            f"GOODPUT_SCENARIO_COUNT_MISMATCH ({label}): invalid scenario counts "
+            f"completed_requests={sc.completed_requests}, num_requests={sc.num_requests}."
+        )
+        reasons.append(msg)
+        warnings.append(msg)
+        anomalies.append(
+            TelemetryAnomaly(
+                scenario_id=sc.scenario_id,
+                code="GOODPUT_SCENARIO_COUNT_MISMATCH",
+                source="comparison",
+                message=msg,
+            )
+        )
+        invalid = True
+
+    if (sc.num_requests > 0 or gp.total_requests > 0) and gp.total_requests != sc.num_requests:
+        msg = (
+            f"GOODPUT_SCENARIO_COUNT_MISMATCH ({label}): "
+            f"goodput.total_requests={gp.total_requests} != scenario.num_requests={sc.num_requests}."
+        )
+        reasons.append(msg)
+        warnings.append(msg)
+        anomalies.append(
+            TelemetryAnomaly(
+                scenario_id=sc.scenario_id,
+                code="GOODPUT_SCENARIO_COUNT_MISMATCH",
+                source="comparison",
+                message=msg,
+            )
+        )
+        invalid = True
+
+    if gp.slo_passing_requests > sc.completed_requests:
+        msg = (
+            f"GOODPUT_SCENARIO_COUNT_MISMATCH ({label}): "
+            f"goodput.slo_passing_requests={gp.slo_passing_requests} > "
+            f"scenario.completed_requests={sc.completed_requests}."
+        )
+        reasons.append(msg)
+        warnings.append(msg)
+        anomalies.append(
+            TelemetryAnomaly(
+                scenario_id=sc.scenario_id,
+                code="GOODPUT_SCENARIO_COUNT_MISMATCH",
+                source="comparison",
+                message=msg,
+            )
+        )
+        invalid = True
+
+    if not math.isfinite(sc.wall_s) or sc.wall_s <= 0.0:
+        msg = (
+            f"GOODPUT_WALL_TIME_MISMATCH ({label}): scenario wall_s={sc.wall_s!r} "
+            "must be finite and > 0 when Goodput is evaluated."
+        )
+        reasons.append(msg)
+        warnings.append(msg)
+        anomalies.append(
+            TelemetryAnomaly(
+                scenario_id=sc.scenario_id,
+                code="GOODPUT_WALL_TIME_MISMATCH",
+                source="comparison",
+                message=msg,
+            )
+        )
+        invalid = True
+    else:
+        expected_qps = gp.slo_passing_requests / float(sc.wall_s)
+        tol = max(1e-3, 0.01 * expected_qps)
+        if abs(gp.goodput_qps - expected_qps) > tol:
+            msg = (
+                f"GOODPUT_WALL_TIME_MISMATCH ({label}): goodput_qps={gp.goodput_qps:.4f} "
+                f"inconsistent with slo_passing_requests/wall_s="
+                f"{gp.slo_passing_requests}/{sc.wall_s:.4f}={expected_qps:.4f} "
+                f"(tol={tol:.4f})."
+            )
+            reasons.append(msg)
+            warnings.append(msg)
+            anomalies.append(
+                TelemetryAnomaly(
+                    scenario_id=sc.scenario_id,
+                    code="GOODPUT_WALL_TIME_MISMATCH",
+                    source="comparison",
+                    message=msg,
+                )
+            )
+            invalid = True
+
+    return invalid
+
+
+def _check_receipt_goodput_aggregate(
+    receipt: ReceiptV1,
+    label: str,
+    reasons: list[str],
+    warnings: list[str],
+    anomalies: list[TelemetryAnomaly],
+) -> bool:
+    """Cross-check receipt.goodput aggregate against per-scenario GoodputSummary sums."""
+    if receipt.goodput is None or not receipt.scenarios:
+        return False
+    with_gp = [sc for sc in receipt.scenarios if sc.goodput is not None]
+    if not with_gp:
+        return False
+    invalid = False
+    sum_total = sum(sc.goodput.total_requests for sc in with_gp if sc.goodput is not None)
+    sum_passing = sum(sc.goodput.slo_passing_requests for sc in with_gp if sc.goodput is not None)
+    sum_wall = sum(sc.wall_s for sc in with_gp)
+
+    if receipt.goodput.total_requests != sum_total:
+        msg = (
+            f"GOODPUT_RECEIPT_AGGREGATE_MISMATCH ({label}): "
+            f"receipt.goodput.total_requests={receipt.goodput.total_requests} != "
+            f"sum(scenario.goodput.total_requests)={sum_total}."
+        )
+        reasons.append(msg)
+        warnings.append(msg)
+        anomalies.append(
+            TelemetryAnomaly(
+                scenario_id="receipt",
+                code="GOODPUT_RECEIPT_AGGREGATE_MISMATCH",
+                source="comparison",
+                message=msg,
+            )
+        )
+        invalid = True
+
+    if receipt.goodput.slo_passing_requests != sum_passing:
+        msg = (
+            f"GOODPUT_RECEIPT_AGGREGATE_MISMATCH ({label}): "
+            f"receipt.goodput.slo_passing_requests={receipt.goodput.slo_passing_requests} != "
+            f"sum(scenario.goodput.slo_passing_requests)={sum_passing}."
+        )
+        reasons.append(msg)
+        warnings.append(msg)
+        anomalies.append(
+            TelemetryAnomaly(
+                scenario_id="receipt",
+                code="GOODPUT_RECEIPT_AGGREGATE_MISMATCH",
+                source="comparison",
+                message=msg,
+            )
+        )
+        invalid = True
+
+    if not math.isfinite(sum_wall) or sum_wall <= 0.0:
+        msg = (
+            f"GOODPUT_RECEIPT_AGGREGATE_MISMATCH ({label}): "
+            f"sum(scenario.wall_s)={sum_wall!r} must be finite and > 0."
+        )
+        reasons.append(msg)
+        warnings.append(msg)
+        anomalies.append(
+            TelemetryAnomaly(
+                scenario_id="receipt",
+                code="GOODPUT_RECEIPT_AGGREGATE_MISMATCH",
+                source="comparison",
+                message=msg,
+            )
+        )
+        invalid = True
+    else:
+        expected_agg_qps = sum_passing / float(sum_wall)
+        tol = max(1e-3, 0.01 * expected_agg_qps)
+        if abs(receipt.goodput.goodput_qps - expected_agg_qps) > tol:
+            msg = (
+                f"GOODPUT_RECEIPT_AGGREGATE_MISMATCH ({label}): "
+                f"receipt.goodput.goodput_qps={receipt.goodput.goodput_qps:.4f} inconsistent with "
+                f"sum(slo_passing_requests)/sum(wall_s)={sum_passing}/{sum_wall:.4f}="
+                f"{expected_agg_qps:.4f} (tol={tol:.4f})."
+            )
+            reasons.append(msg)
+            warnings.append(msg)
+            anomalies.append(
+                TelemetryAnomaly(
+                    scenario_id="receipt",
+                    code="GOODPUT_RECEIPT_AGGREGATE_MISMATCH",
+                    source="comparison",
+                    message=msg,
+                )
+            )
+            invalid = True
+
+    return invalid
+
+
 def evaluate_verdict(
     candidate: ReceiptV1,
     *,
@@ -383,12 +634,16 @@ def evaluate_verdict(
     competitor: ReceiptV1 | None = None,
     policy: RegressionPolicy | None = None,
     scenario_weights: dict[str, float] | None = None,
+    trusted_suite: SuiteSpec | None = None,
 ) -> ComparisonVerdict:
     """Compare candidate against incumbent & optional competitor under deterministic rules."""
     pol = policy or RegressionPolicy()
     weights = scenario_weights or {}
     inc_map = incumbent.scenario_map() if incumbent is not None else {}
     comp_map = competitor.scenario_map() if competitor is not None else {}
+    trusted_map: dict[str, ScenarioSpec] = (
+        {s.scenario_id: s for s in trusted_suite.scenarios} if trusted_suite is not None else {}
+    )
 
     cand_anomalies = detect_telemetry_anomalies(candidate.scenarios, source="candidate")
     inc_anomalies = (
@@ -503,6 +758,302 @@ def evaluate_verdict(
         codes = ", ".join(f"{a.scenario_id}:{a.code}" for a in cand_anomalies)
         reasons.append(f"Candidate telemetry anomaly detected ({codes})")
 
+    # Suite & protocol identity enforcement (R16).
+    if incumbent is not None:
+        if candidate.suite_id != incumbent.suite_id:
+            any_regression = True
+            msg = (
+                f"SUITE_IDENTITY_MISMATCH: candidate suite_id={candidate.suite_id!r} "
+                f"!= incumbent suite_id={incumbent.suite_id!r}."
+            )
+            reasons.append(msg)
+            warnings.append(msg)
+            all_anomalies.append(
+                TelemetryAnomaly(
+                    scenario_id="receipt",
+                    code="SUITE_IDENTITY_MISMATCH",
+                    source="comparison",
+                    message=msg,
+                )
+            )
+        if candidate.schema_version != incumbent.schema_version:
+            any_regression = True
+            msg = (
+                f"SUITE_IDENTITY_MISMATCH: candidate schema_version={candidate.schema_version!r} "
+                f"!= incumbent schema_version={incumbent.schema_version!r}."
+            )
+            reasons.append(msg)
+            warnings.append(msg)
+            all_anomalies.append(
+                TelemetryAnomaly(
+                    scenario_id="receipt",
+                    code="SUITE_IDENTITY_MISMATCH",
+                    source="comparison",
+                    message=msg,
+                )
+            )
+        if candidate.suite_digest is not None and incumbent.suite_digest is not None:
+            if candidate.suite_digest != incumbent.suite_digest:
+                any_regression = True
+                msg = (
+                    f"SUITE_IDENTITY_MISMATCH: candidate suite_digest={candidate.suite_digest!r} "
+                    f"!= incumbent suite_digest={incumbent.suite_digest!r}."
+                )
+                reasons.append(msg)
+                warnings.append(msg)
+                all_anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id="receipt",
+                        code="SUITE_IDENTITY_MISMATCH",
+                        source="comparison",
+                        message=msg,
+                    )
+                )
+        elif (candidate.suite_digest is None) != (incumbent.suite_digest is None):
+            msg = (
+                f"INSUFFICIENT_SUITE_EVIDENCE: one-sided suite_digest "
+                f"(candidate={candidate.suite_digest!r}, incumbent={incumbent.suite_digest!r})."
+            )
+            warnings.append(msg)
+            if pol.strict_evidence:
+                any_regression = True
+                reasons.append(msg)
+                all_anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id="receipt",
+                        code="INSUFFICIENT_SUITE_EVIDENCE",
+                        source="comparison",
+                        message=msg,
+                    )
+                )
+        if candidate.protocol_version is not None and incumbent.protocol_version is not None:
+            if candidate.protocol_version != incumbent.protocol_version:
+                any_regression = True
+                msg = (
+                    f"SUITE_IDENTITY_MISMATCH: candidate protocol_version="
+                    f"{candidate.protocol_version!r} != incumbent protocol_version="
+                    f"{incumbent.protocol_version!r}."
+                )
+                reasons.append(msg)
+                warnings.append(msg)
+                all_anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id="receipt",
+                        code="SUITE_IDENTITY_MISMATCH",
+                        source="comparison",
+                        message=msg,
+                    )
+                )
+        elif (candidate.protocol_version is None) != (incumbent.protocol_version is None):
+            msg = (
+                f"INSUFFICIENT_SUITE_EVIDENCE: one-sided protocol_version "
+                f"(candidate={candidate.protocol_version!r}, incumbent={incumbent.protocol_version!r})."
+            )
+            warnings.append(msg)
+            if pol.strict_evidence:
+                any_regression = True
+                reasons.append(msg)
+                all_anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id="receipt",
+                        code="INSUFFICIENT_SUITE_EVIDENCE",
+                        source="comparison",
+                        message=msg,
+                    )
+                )
+
+    if trusted_suite is not None:
+        trusted_digest = trusted_suite.compute_digest()
+        for rec_label, rec_obj in (
+            ("candidate", candidate),
+            *( [("incumbent", incumbent)] if incumbent is not None else [] ),
+        ):
+            if rec_obj.suite_id != trusted_suite.suite_id:
+                any_regression = True
+                msg = (
+                    f"SUITE_IDENTITY_MISMATCH ({rec_label}): suite_id={rec_obj.suite_id!r} "
+                    f"!= trusted_suite.suite_id={trusted_suite.suite_id!r}."
+                )
+                reasons.append(msg)
+                warnings.append(msg)
+                all_anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id="receipt",
+                        code="SUITE_IDENTITY_MISMATCH",
+                        source="comparison",
+                        message=msg,
+                    )
+                )
+            if rec_obj.suite_digest is not None and rec_obj.suite_digest != trusted_digest:
+                any_regression = True
+                msg = (
+                    f"SUITE_IDENTITY_MISMATCH ({rec_label}): suite_digest={rec_obj.suite_digest!r} "
+                    f"!= trusted_suite digest={trusted_digest!r}."
+                )
+                reasons.append(msg)
+                warnings.append(msg)
+                all_anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id="receipt",
+                        code="SUITE_IDENTITY_MISMATCH",
+                        source="comparison",
+                        message=msg,
+                    )
+                )
+            if (
+                trusted_suite.protocol_version is not None
+                and rec_obj.protocol_version is not None
+                and rec_obj.protocol_version != trusted_suite.protocol_version
+            ):
+                any_regression = True
+                msg = (
+                    f"SUITE_IDENTITY_MISMATCH ({rec_label}): protocol_version="
+                    f"{rec_obj.protocol_version!r} != trusted_suite.protocol_version="
+                    f"{trusted_suite.protocol_version!r}."
+                )
+                reasons.append(msg)
+                warnings.append(msg)
+                all_anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id="receipt",
+                        code="SUITE_IDENTITY_MISMATCH",
+                        source="comparison",
+                        message=msg,
+                    )
+                )
+
+    # Scenario set integrity: duplicates, missing scenarios, and undeclared extras (R15).
+    cand_dups = _find_duplicate_scenario_ids(candidate.scenarios)
+    if cand_dups:
+        any_regression = True
+        msg = f"DUPLICATE_SCENARIO (candidate): duplicate scenario_id(s): {', '.join(cand_dups)}."
+        reasons.append(msg)
+        warnings.append(msg)
+        for sid in cand_dups:
+            all_anomalies.append(
+                TelemetryAnomaly(
+                    scenario_id=sid,
+                    code="DUPLICATE_SCENARIO",
+                    source="candidate",
+                    message=msg,
+                )
+            )
+    if incumbent is not None:
+        inc_dups = _find_duplicate_scenario_ids(incumbent.scenarios)
+        if inc_dups:
+            any_regression = True
+            msg = f"DUPLICATE_SCENARIO (incumbent): duplicate scenario_id(s): {', '.join(inc_dups)}."
+            reasons.append(msg)
+            warnings.append(msg)
+            for sid in inc_dups:
+                all_anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id=sid,
+                        code="DUPLICATE_SCENARIO",
+                        source="incumbent",
+                        message=msg,
+                    )
+                )
+    if trusted_suite is not None:
+        suite_dups = _find_duplicate_scenario_ids(trusted_suite.scenarios)
+        if suite_dups:
+            any_regression = True
+            msg = f"DUPLICATE_SCENARIO (trusted_suite): duplicate scenario_id(s): {', '.join(suite_dups)}."
+            reasons.append(msg)
+            warnings.append(msg)
+            for sid in suite_dups:
+                all_anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id=sid,
+                        code="DUPLICATE_SCENARIO",
+                        source="comparison",
+                        message=msg,
+                    )
+                )
+
+    cand_sids = {sc.scenario_id for sc in candidate.scenarios}
+    inc_sids = {sc.scenario_id for sc in incumbent.scenarios} if incumbent is not None else set()
+    trusted_sids = set(trusted_map.keys())
+
+    if incumbent is not None:
+        missing_from_cand = sorted(inc_sids - cand_sids)
+        for sid in missing_from_cand:
+            any_regression = True
+            msg = (
+                f"MISSING_SCENARIO ({sid}): scenario present in incumbent is missing from "
+                "candidate (receipt summary cannot mask dropped scenarios)."
+            )
+            reasons.append(msg)
+            warnings.append(msg)
+            all_anomalies.append(
+                TelemetryAnomaly(
+                    scenario_id=sid,
+                    code="MISSING_SCENARIO",
+                    source="comparison",
+                    message=msg,
+                )
+            )
+
+    if trusted_suite is not None:
+        missing_vs_suite = sorted(trusted_sids - cand_sids)
+        for sid in missing_vs_suite:
+            any_regression = True
+            msg = (
+                f"MISSING_SCENARIO ({sid}): scenario required by trusted_suite "
+                f"{trusted_suite.suite_id!r} is missing from candidate."
+            )
+            reasons.append(msg)
+            warnings.append(msg)
+            all_anomalies.append(
+                TelemetryAnomaly(
+                    scenario_id=sid,
+                    code="MISSING_SCENARIO",
+                    source="comparison",
+                    message=msg,
+                )
+            )
+        if incumbent is not None:
+            inc_missing_vs_suite = sorted(trusted_sids - inc_sids)
+            for sid in inc_missing_vs_suite:
+                any_regression = True
+                msg = (
+                    f"MISSING_SCENARIO ({sid}): scenario required by trusted_suite "
+                    f"{trusted_suite.suite_id!r} is missing from incumbent."
+                )
+                reasons.append(msg)
+                warnings.append(msg)
+                all_anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id=sid,
+                        code="MISSING_SCENARIO",
+                        source="comparison",
+                        message=msg,
+                    )
+                )
+
+    undeclared_sids: set[str] = set()
+    if incumbent is not None:
+        undeclared_sids.update(cand_sids - inc_sids)
+    if trusted_suite is not None:
+        undeclared_sids.update(cand_sids - trusted_sids)
+    for sid in sorted(undeclared_sids):
+        msg = (
+            f"UNDECLARED_SCENARIO ({sid}): candidate includes scenario absent from "
+            f"{'trusted_suite/incumbent' if trusted_suite is not None else 'incumbent'}."
+        )
+        warnings.append(msg)
+        if pol.strict_evidence or trusted_suite is not None:
+            any_regression = True
+            reasons.append(msg)
+            all_anomalies.append(
+                TelemetryAnomaly(
+                    scenario_id=sid,
+                    code="UNDECLARED_SCENARIO",
+                    source="comparison",
+                    message=msg,
+                )
+            )
+
     # Receipt-level SLO & workload contract comparability check.
     if incumbent is not None:
         receipt_contract_issues = check_slo_contract_comparability(
@@ -522,12 +1073,20 @@ def evaluate_verdict(
                 )
             )
 
-    # Validate receipt-level Goodput summaries whenever present.
+    # Validate receipt-level Goodput summaries and aggregate consistency whenever present (R17).
     if candidate.goodput is not None:
         if _check_goodput_validity(candidate.goodput, "candidate receipt", reasons, warnings):
             any_regression = True
+        if _check_receipt_goodput_aggregate(
+            candidate, "candidate receipt", reasons, warnings, all_anomalies
+        ):
+            any_regression = True
     if incumbent is not None and incumbent.goodput is not None:
         if _check_goodput_validity(incumbent.goodput, "incumbent receipt", reasons, warnings):
+            any_regression = True
+        if _check_receipt_goodput_aggregate(
+            incumbent, "incumbent receipt", reasons, warnings, all_anomalies
+        ):
             any_regression = True
 
     goodput_policy_required = (
@@ -572,14 +1131,17 @@ def evaluate_verdict(
     weighted_gp_num = 0.0
     weighted_gp_den = 0.0
 
+    _required_geom_fields = ("prompt_tokens", "output_tokens", "concurrency", "prefix_hit_ratio")
+
     for sc in candidate.scenarios:
         inc = inc_map.get(sc.scenario_id)
         comp = comp_map.get(sc.scenario_id)
+        trusted_spec = trusted_map.get(sc.scenario_id)
         cand_bad = sc.scenario_id in cand_bad_sids
         inc_bad = sc.scenario_id in inc_bad_sids
         comp_bad = sc.scenario_id in comp_bad_sids
 
-        # Per-scenario SLO & workload contract comparability check.
+        # Per-scenario SLO & workload contract comparability check (R16).
         if inc is not None and incumbent is not None:
             sc_contract_issues = check_slo_contract_comparability(sc, inc, candidate, incumbent)
             if sc_contract_issues:
@@ -599,10 +1161,237 @@ def evaluate_verdict(
                     )
                 )
 
-        # Per-scenario Goodput presence & arithmetic validity (receipt summary never masks missing scenarios).
+            if pol.strict_evidence:
+                missing_geom = [
+                    f
+                    for f in _required_geom_fields
+                    if getattr(sc, f, None) is None or getattr(inc, f, None) is None
+                ]
+                if missing_geom:
+                    any_regression = True
+                    msg = (
+                        f"INSUFFICIENT_SUITE_EVIDENCE ({sc.scenario_id}): missing workload "
+                        f"geometry field(s) in strict mode: {', '.join(missing_geom)}."
+                    )
+                    reasons.append(msg)
+                    warnings.append(msg)
+                    all_anomalies.append(
+                        TelemetryAnomaly(
+                            scenario_id=sc.scenario_id,
+                            code="INSUFFICIENT_SUITE_EVIDENCE",
+                            source="comparison",
+                            message=msg,
+                        )
+                    )
+        elif pol.strict_evidence:
+            missing_geom = [f for f in _required_geom_fields if getattr(sc, f, None) is None]
+            if missing_geom:
+                any_regression = True
+                msg = (
+                    f"INSUFFICIENT_SUITE_EVIDENCE ({sc.scenario_id}): candidate missing workload "
+                    f"geometry field(s) in strict mode: {', '.join(missing_geom)}."
+                )
+                reasons.append(msg)
+                warnings.append(msg)
+                all_anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id=sc.scenario_id,
+                        code="INSUFFICIENT_SUITE_EVIDENCE",
+                        source="comparison",
+                        message=msg,
+                    )
+                )
+
+        # Trusted-suite geometry & sample-count / weight checks (R15 & R16).
+        if trusted_spec is not None:
+            suite_geom_issues: list[str] = []
+            if sc.prompt_tokens is not None and sc.prompt_tokens != trusted_spec.input_tokens:
+                suite_geom_issues.append(
+                    f"prompt_tokens={sc.prompt_tokens} != trusted_suite.input_tokens={trusted_spec.input_tokens}"
+                )
+            if sc.output_tokens is not None and sc.output_tokens != trusted_spec.output_tokens:
+                suite_geom_issues.append(
+                    f"output_tokens={sc.output_tokens} != trusted_suite.output_tokens={trusted_spec.output_tokens}"
+                )
+            if sc.concurrency is not None and sc.concurrency != trusted_spec.concurrency:
+                suite_geom_issues.append(
+                    f"concurrency={sc.concurrency} != trusted_suite.concurrency={trusted_spec.concurrency}"
+                )
+            if (
+                sc.prefix_hit_ratio is not None
+                and not math.isclose(
+                    sc.prefix_hit_ratio, trusted_spec.prefix_hit_ratio, rel_tol=1e-6, abs_tol=1e-6
+                )
+            ):
+                suite_geom_issues.append(
+                    f"prefix_hit_ratio={sc.prefix_hit_ratio} != trusted_suite={trusted_spec.prefix_hit_ratio}"
+                )
+            if suite_geom_issues:
+                any_regression = True
+                msg = f"SLO_CONTRACT_MISMATCH ({sc.scenario_id}): {'; '.join(suite_geom_issues)}"
+                reasons.append(msg)
+                warnings.append(msg)
+                all_anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id=sc.scenario_id,
+                        code="SLO_CONTRACT_MISMATCH",
+                        source="comparison",
+                        message=msg,
+                    )
+                )
+
+        # Sample-count integrity (R15).
+        if pol.strict_evidence or trusted_suite is not None:
+            if inc is not None:
+                if sc.num_requests < inc.num_requests:
+                    any_regression = True
+                    msg = (
+                        f"SCENARIO_SAMPLE_COUNT_MISMATCH ({sc.scenario_id}): "
+                        f"candidate num_requests={sc.num_requests} < incumbent={inc.num_requests}."
+                    )
+                    reasons.append(msg)
+                    warnings.append(msg)
+                    all_anomalies.append(
+                        TelemetryAnomaly(
+                            scenario_id=sc.scenario_id,
+                            code="SCENARIO_SAMPLE_COUNT_MISMATCH",
+                            source="comparison",
+                            message=msg,
+                        )
+                    )
+                if (
+                    sc.goodput is not None
+                    and inc.goodput is not None
+                    and sc.goodput.total_requests < inc.goodput.total_requests
+                ):
+                    any_regression = True
+                    msg = (
+                        f"SCENARIO_SAMPLE_COUNT_MISMATCH ({sc.scenario_id}): "
+                        f"candidate goodput.total_requests={sc.goodput.total_requests} < "
+                        f"incumbent={inc.goodput.total_requests}."
+                    )
+                    reasons.append(msg)
+                    warnings.append(msg)
+                    all_anomalies.append(
+                        TelemetryAnomaly(
+                            scenario_id=sc.scenario_id,
+                            code="SCENARIO_SAMPLE_COUNT_MISMATCH",
+                            source="comparison",
+                            message=msg,
+                        )
+                    )
+            if trusted_spec is not None:
+                expected_n = trusted_spec.num_requests or trusted_spec.concurrency
+                if sc.num_requests < expected_n:
+                    any_regression = True
+                    msg = (
+                        f"SCENARIO_SAMPLE_COUNT_MISMATCH ({sc.scenario_id}): "
+                        f"candidate num_requests={sc.num_requests} < trusted_suite={expected_n}."
+                    )
+                    reasons.append(msg)
+                    warnings.append(msg)
+                    all_anomalies.append(
+                        TelemetryAnomaly(
+                            scenario_id=sc.scenario_id,
+                            code="SCENARIO_SAMPLE_COUNT_MISMATCH",
+                            source="comparison",
+                            message=msg,
+                        )
+                    )
+                if sc.goodput is not None and sc.goodput.total_requests < expected_n:
+                    any_regression = True
+                    msg = (
+                        f"SCENARIO_SAMPLE_COUNT_MISMATCH ({sc.scenario_id}): "
+                        f"candidate goodput.total_requests={sc.goodput.total_requests} < "
+                        f"trusted_suite={expected_n}."
+                    )
+                    reasons.append(msg)
+                    warnings.append(msg)
+                    all_anomalies.append(
+                        TelemetryAnomaly(
+                            scenario_id=sc.scenario_id,
+                            code="SCENARIO_SAMPLE_COUNT_MISMATCH",
+                            source="comparison",
+                            message=msg,
+                        )
+                    )
+
+        # Scenario weight integrity (R15).
+        weight_issues: list[str] = []
+        if inc is not None:
+            if (
+                sc.weight is not None
+                and inc.weight is not None
+                and not math.isclose(sc.weight, inc.weight, rel_tol=1e-6, abs_tol=1e-6)
+            ):
+                weight_issues.append(f"candidate weight={sc.weight} != incumbent weight={inc.weight}")
+            elif pol.strict_evidence and (sc.weight is None) != (inc.weight is None):
+                weight_issues.append(
+                    f"one-sided weight in strict mode (candidate={sc.weight!r}, incumbent={inc.weight!r})"
+                )
+        if trusted_spec is not None:
+            if sc.weight is not None and not math.isclose(
+                sc.weight, trusted_spec.weight, rel_tol=1e-6, abs_tol=1e-6
+            ):
+                weight_issues.append(
+                    f"candidate weight={sc.weight} != trusted_suite weight={trusted_spec.weight}"
+                )
+            if (
+                inc is not None
+                and inc.weight is not None
+                and not math.isclose(inc.weight, trusted_spec.weight, rel_tol=1e-6, abs_tol=1e-6)
+            ):
+                weight_issues.append(
+                    f"incumbent weight={inc.weight} != trusted_suite weight={trusted_spec.weight}"
+                )
+            if sc.scenario_id in weights and not math.isclose(
+                weights[sc.scenario_id], trusted_spec.weight, rel_tol=1e-6, abs_tol=1e-6
+            ):
+                weight_issues.append(
+                    f"scenario_weights[{sc.scenario_id!r}]={weights[sc.scenario_id]} "
+                    f"!= trusted_suite weight={trusted_spec.weight}"
+                )
+        if sc.scenario_id in weights:
+            if sc.weight is not None and not math.isclose(
+                weights[sc.scenario_id], sc.weight, rel_tol=1e-6, abs_tol=1e-6
+            ):
+                weight_issues.append(
+                    f"scenario_weights[{sc.scenario_id!r}]={weights[sc.scenario_id]} "
+                    f"!= candidate weight={sc.weight}"
+                )
+            if (
+                inc is not None
+                and inc.weight is not None
+                and not math.isclose(
+                    weights[sc.scenario_id], inc.weight, rel_tol=1e-6, abs_tol=1e-6
+                )
+            ):
+                weight_issues.append(
+                    f"scenario_weights[{sc.scenario_id!r}]={weights[sc.scenario_id]} "
+                    f"!= incumbent weight={inc.weight}"
+                )
+        if weight_issues:
+            any_regression = True
+            msg = f"SCENARIO_WEIGHT_MISMATCH ({sc.scenario_id}): {'; '.join(weight_issues)}"
+            reasons.append(msg)
+            warnings.append(msg)
+            all_anomalies.append(
+                TelemetryAnomaly(
+                    scenario_id=sc.scenario_id,
+                    code="SCENARIO_WEIGHT_MISMATCH",
+                    source="comparison",
+                    message=msg,
+                )
+            )
+
+        # Per-scenario Goodput presence, arithmetic validity, & wall_s/count consistency (R17).
         if sc.goodput is not None:
             if _check_goodput_validity(
                 sc.goodput, f"candidate {sc.scenario_id}", reasons, warnings
+            ):
+                any_regression = True
+            if _check_scenario_goodput_consistency(
+                sc, f"candidate {sc.scenario_id}", reasons, warnings, all_anomalies
             ):
                 any_regression = True
         elif require_scenario_goodput:
@@ -614,10 +1403,32 @@ def evaluate_verdict(
             warnings.append(miss_msg)
             any_regression = True
 
+        if pol.strict_evidence and (not math.isfinite(sc.wall_s) or sc.wall_s <= 0.0):
+            if sc.goodput is None:
+                any_regression = True
+                msg = (
+                    f"GOODPUT_WALL_TIME_MISMATCH (candidate {sc.scenario_id}): "
+                    f"wall_s={sc.wall_s!r} must be finite and > 0 in strict mode."
+                )
+                reasons.append(msg)
+                warnings.append(msg)
+                all_anomalies.append(
+                    TelemetryAnomaly(
+                        scenario_id=sc.scenario_id,
+                        code="GOODPUT_WALL_TIME_MISMATCH",
+                        source="comparison",
+                        message=msg,
+                    )
+                )
+
         if inc is not None:
             if inc.goodput is not None:
                 if _check_goodput_validity(
                     inc.goodput, f"incumbent {sc.scenario_id}", reasons, warnings
+                ):
+                    any_regression = True
+                if _check_scenario_goodput_consistency(
+                    inc, f"incumbent {sc.scenario_id}", reasons, warnings, all_anomalies
                 ):
                     any_regression = True
             elif require_scenario_goodput:
@@ -794,7 +1605,12 @@ def evaluate_verdict(
             any_regression = True
             reasons.append(f"{sc.scenario_id}: {'; '.join(reg_reasons)}")
 
-        w = weights.get(sc.scenario_id, 1.0)
+        default_w = (
+            trusted_spec.weight
+            if trusted_spec is not None
+            else (sc.weight if sc.weight is not None else 1.0)
+        )
+        w = weights.get(sc.scenario_id, default_w)
         if inc_tps_pct is not None:
             weighted_gain_num += w * inc_tps_pct
             weighted_gain_den += w
