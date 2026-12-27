@@ -334,11 +334,37 @@ class SuiteSpec(BaseModel):
     agent_trace: AgentTraceSloSpec | None = None
     cold_jit_ratio_threshold: float = Field(default=1.25, gt=1.0)
 
+    def required_gate_ids(self) -> list[str]:
+        """Return ordered, deduplicated gate case IDs required by this declarative suite."""
+        ids: list[str] = []
+        seen: set[str] = set()
+        for gate in self.gates:
+            if gate.case_id not in seen:
+                ids.append(gate.case_id)
+                seen.add(gate.case_id)
+        if self.gate_config is not None:
+            runtime_checks = (
+                (self.gate_config.health_generate_probe, "health_generate_probe"),
+                (self.gate_config.require_zero_recompilations, "zero_runtime_recompilations"),
+                (self.gate_config.kv_checksum_ref is not None, "kv_checksum_parity"),
+            )
+            for enabled, gate_id in runtime_checks:
+                if enabled and gate_id not in seen:
+                    ids.append(gate_id)
+                    seen.add(gate_id)
+        return ids
+
     def compute_digest(self) -> str:
         """Deterministic SHA-256 digest of the declarative suite measurement contract."""
         payload = {
             "suite_id": self.suite_id,
             "protocol_version": self.protocol_version,
+            "gates": [g.model_dump(exclude_none=True) for g in self.gates],
+            "gate_config": (
+                self.gate_config.model_dump(exclude_none=True)
+                if self.gate_config is not None
+                else None
+            ),
             "slo": self.slo.model_dump(exclude_none=True) if self.slo is not None else None,
             "scenarios": [
                 {
@@ -404,6 +430,7 @@ class ScenarioMetrics(BaseModel):
     completion_rate: float
     failed_requests: int | None = None
     error_rate: float | None = None
+    output_cap_violations: int | None = Field(default=None, ge=0)
     prompt_tokens: int | None = None
     output_tokens: int | None = None
     concurrency: int | None = None
@@ -473,9 +500,14 @@ class TelemetryAnomaly(BaseModel):
         "GOODPUT_RECEIPT_AGGREGATE_MISMATCH",
         "NON_FINITE_METRIC",
         "OUTPUT_TPS_WALL_TIME_MISMATCH",
+        "OUTPUT_TOKENS_EXCEED_SCENARIO_CAP",
         "COMPLETION_RATE_MISMATCH",
         "TRUSTED_SLO_CONTRACT_VIOLATION",
         "MISSING_SUITE_IDENTITY_EVIDENCE",
+        "MISSING_REQUIRED_GATE",
+        "DUPLICATE_GATE_RESULT",
+        "CONTRADICTORY_GATE_SUMMARY",
+        "EMPTY_GATE_EVIDENCE",
     ]
     message: str
     source: Literal["candidate", "incumbent", "competitor", "comparison"] = "candidate"

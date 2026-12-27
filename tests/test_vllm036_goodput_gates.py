@@ -43,6 +43,7 @@ from evalith.runner import (
 )
 from evalith.schema import (
     EngineFingerprint,
+    GateCaseResult,
     GateCaseSpec,
     GateConfig,
     GateSuiteResult,
@@ -203,7 +204,10 @@ def _mk_receipt(
     render_fingerprint: str | None = None,
     goodput: GoodputSummary | None = None,
     gate_ok: bool = True,
+    gate_cases: list[GateCaseResult] | None = None,
 ) -> ReceiptV1:
+    cases = list(gate_cases) if gate_cases is not None else []
+    failed_ids = [c.case_id for c in cases if not c.passed] if cases else ([] if gate_ok else ["g1"])
     return ReceiptV1(
         run_id=f"run-{version}",
         suite_id=suite_id,
@@ -217,7 +221,7 @@ def _mk_receipt(
             tp_size=2,
             render_fingerprint=render_fingerprint,
         ),
-        gates=GateSuiteResult(passed=gate_ok, failed_case_ids=[] if gate_ok else ["g1"]),
+        gates=GateSuiteResult(passed=gate_ok and not failed_ids, cases=cases, failed_case_ids=failed_ids),
         scenarios=scenarios,
         goodput=goodput,
     )
@@ -1925,6 +1929,7 @@ def test_r15_scenario_set_sample_count_and_weight_integrity() -> None:
     inc_s1 = _mk_strict_scenario("s1", tps=200.0, wall_s=10.0, slo=slo, weight=1.0)
     inc_s2 = _mk_strict_scenario("s2", tps=200.0, wall_s=10.0, slo=slo, weight=2.0)
     inc_agg = aggregate_goodput_summaries([inc_s1, inc_s2])
+    pass_gates = [GateCaseResult(case_id="g1", kind="greedy_exact", passed=True)]
     inc = _mk_receipt(
         "v1",
         [inc_s1, inc_s2],
@@ -1933,6 +1938,7 @@ def test_r15_scenario_set_sample_count_and_weight_integrity() -> None:
         protocol_version="proto.v1",
         render_fingerprint=rf1,
         goodput=inc_agg,
+        gate_cases=pass_gates,
     )
 
     # Control: identical [s1, s2] with matching counts, weights, and +10% gain -> ACCEPTED
@@ -1946,6 +1952,7 @@ def test_r15_scenario_set_sample_count_and_weight_integrity() -> None:
         protocol_version="proto.v1",
         render_fingerprint=rf1,
         goodput=aggregate_goodput_summaries([cand_s1, cand_s2]),
+        gate_cases=pass_gates,
     )
     v_ctrl = evaluate_verdict(
         cand_ctrl, incumbent=inc, policy=strict_pol, trusted_suite=trusted_suite
@@ -2054,6 +2061,7 @@ def test_r16_cross_suite_protocol_identity_and_legacy_strict_mode() -> None:
 
     inc_sc = _mk_strict_scenario("s1", tps=200.0, wall_s=10.0, slo=slo)
     cand_sc = _mk_strict_scenario("s1", tps=220.0, wall_s=9.0909, slo=slo)
+    pass_gates = [GateCaseResult(case_id="g1", kind="greedy_exact", passed=True)]
 
     inc_base = _mk_receipt(
         "v1",
@@ -2063,6 +2071,7 @@ def test_r16_cross_suite_protocol_identity_and_legacy_strict_mode() -> None:
         protocol_version="proto.v1",
         render_fingerprint=rf1,
         goodput=inc_sc.goodput,
+        gate_cases=pass_gates,
     )
 
     # Control: matching suite_id, digest, protocol, workload geometry -> ACCEPTED
@@ -2074,6 +2083,7 @@ def test_r16_cross_suite_protocol_identity_and_legacy_strict_mode() -> None:
         protocol_version="proto.v1",
         render_fingerprint=rf1,
         goodput=cand_sc.goodput,
+        gate_cases=pass_gates,
     )
     v_same = evaluate_verdict(cand_same, incumbent=inc_base, policy=strict_pol)
     assert v_same.status == VerdictStatus.ACCEPTED, v_same.reasons
@@ -2286,6 +2296,7 @@ def test_r17_goodput_wall_time_scenario_counts_and_receipt_aggregate_consistency
     # 5. Receipt-level goodput aggregate contradicts sum of scenario goodputs -> GOODPUT_RECEIPT_AGGREGATE_MISMATCH -> REJECTED
     inc_s1 = _mk_strict_scenario("s1", tps=200.0, wall_s=10.24, slo=slo)
     inc_s2 = _mk_strict_scenario("s2", tps=200.0, wall_s=10.24, slo=slo)
+    pass_gates = [GateCaseResult(case_id="g1", kind="greedy_exact", passed=True)]
     inc_pair = _mk_receipt(
         "v1-pair",
         [inc_s1, inc_s2],
@@ -2294,6 +2305,7 @@ def test_r17_goodput_wall_time_scenario_counts_and_receipt_aggregate_consistency
         protocol_version="proto.v1",
         render_fingerprint=rf1,
         goodput=aggregate_goodput_summaries([inc_s1, inc_s2]),
+        gate_cases=pass_gates,
     )
     c_s1 = _mk_strict_scenario("s1", tps=220.0, wall_s=9.3091, slo=slo)
     c_s2 = _mk_strict_scenario("s2", tps=220.0, wall_s=9.3091, slo=slo)
@@ -2315,6 +2327,7 @@ def test_r17_goodput_wall_time_scenario_counts_and_receipt_aggregate_consistency
             protocol_version="proto.v1",
             render_fingerprint=rf1,
             goodput=bad_agg_qps,
+            gate_cases=pass_gates,
         ),
         incumbent=inc_pair,
         policy=strict_pol,
@@ -2339,6 +2352,7 @@ def test_r17_goodput_wall_time_scenario_counts_and_receipt_aggregate_consistency
             protocol_version="proto.v1",
             render_fingerprint=rf1,
             goodput=bad_agg_cnt,
+            gate_cases=pass_gates,
         ),
         incumbent=inc_pair,
         policy=strict_pol,
@@ -2355,6 +2369,7 @@ def test_r17_goodput_wall_time_scenario_counts_and_receipt_aggregate_consistency
         protocol_version="proto.v1",
         render_fingerprint=rf1,
         goodput=aggregate_goodput_summaries([c_s1, c_s2]),
+        gate_cases=pass_gates,
     )
     v_good = evaluate_verdict(cand_good, incumbent=inc_pair, policy=strict_pol)
     assert v_good.status == VerdictStatus.ACCEPTED, v_good.reasons
@@ -2654,6 +2669,7 @@ def test_r23_recompute_output_tps_and_completion_rate_both_sides() -> None:
             protocol_version="proto.v2",
             render_fingerprint=rf1,
             goodput=sc.goodput,
+            gate_cases=[GateCaseResult(case_id="g1", kind="greedy_exact", passed=True)],
         )
 
     inc_valid = _wrap("v1", _mk_r23_sc(tps=200.0, wall_s=10.24, total_output_tokens=2048))
@@ -2843,13 +2859,14 @@ def test_r24_trusted_suite_enforces_effective_slo_contract_both_sides() -> None:
             scenario_name="Scenario s1",
             weight=1.0,
         )
+        pass_gates = [GateCaseResult(case_id="g1", kind="greedy_exact", passed=True)]
         inc_r = _mk_receipt(
             "v1", [inc_sc], suite_id="r24_suite", suite_digest=digest, protocol_version="proto.v2",
-            render_fingerprint=rf1, goodput=inc_gp,
+            render_fingerprint=rf1, goodput=inc_gp, gate_cases=pass_gates,
         )
         cand_r = _mk_receipt(
             "v2", [cand_sc], suite_id="r24_suite", suite_digest=digest, protocol_version="proto.v2",
-            render_fingerprint=rf1, goodput=cand_gp,
+            render_fingerprint=rf1, goodput=cand_gp, gate_cases=pass_gates,
         )
         return inc_r, cand_r
 
@@ -3023,13 +3040,14 @@ def test_r25_strict_suite_identity_and_cli_funnel_trusted_suite_wiring(tmp_path:
     assert any("MISSING_SUITE_IDENTITY_EVIDENCE" in r for r in v_both_none_with_suite.reasons)
 
     # 2. One-side missing identity -> REJECTED
+    math_pass = [GateCaseResult(case_id="math", kind="greedy_exact", passed=True)]
     inc_full = _mk_receipt(
         "v1", [inc_sc], suite_id="r25_suite", suite_digest=digest, protocol_version="proto.v2",
-        render_fingerprint=rf1, goodput=inc_sc.goodput,
+        render_fingerprint=rf1, goodput=inc_sc.goodput, gate_cases=math_pass,
     )
     cand_full = _mk_receipt(
         "v2", [cand_sc], suite_id="r25_suite", suite_digest=digest, protocol_version="proto.v2",
-        render_fingerprint=rf1, goodput=cand_sc.goodput,
+        render_fingerprint=rf1, goodput=cand_sc.goodput, gate_cases=math_pass,
     )
     v_one_side = evaluate_verdict(
         cand_none, incumbent=inc_full, policy=strict_pol, trusted_suite=suite
@@ -3258,6 +3276,7 @@ def test_r25_strict_suite_identity_and_cli_funnel_trusted_suite_wiring(tmp_path:
             protocol_version="proto.v2",
             render_fingerprint=rf1,
             goodput=aggregate_goodput_summaries([good_inc_s1, good_inc_s2]),
+            gate_cases=math_pass,
         )
         f_ok = run_multi_fidelity_funnel(
             client,
@@ -3350,5 +3369,594 @@ def test_r29_shared_sse_byte_streams_abort_and_missing_done() -> None:
         gp_no_done = compute_goodput_summary([res_no_done], wall_s=max(1e-4, res_no_done.wall_s), slo=slo)
         assert gp_no_done.slo_passing_requests == 0
         assert gp_no_done.slo_pass_rate == 0.0
+    finally:
+        srv.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 8. Issue #221 Round-4 Regression Suites: R30, R31, R33
+# ---------------------------------------------------------------------------
+
+
+def test_r30_output_token_ceiling_both_sides_runner_and_cli(tmp_path: Path) -> None:
+    """R30: enforce physical output token ceiling against trusted scenario cap on BOTH sides."""
+    rf1 = "rf1:r30-cap"
+    slo = SloSpec(ttft_ms=1000.0)
+    suite = SuiteSpec(
+        suite_id="r30_suite",
+        protocol_version="proto.v2",
+        slo=slo,
+        gates=[
+            GateCaseSpec(
+                case_id="g1",
+                kind="greedy_exact",
+                prompt="1+1?",
+                expected_substring="2",
+            )
+        ],
+        scenarios=[
+            ScenarioSpec(
+                scenario_id="s1",
+                title="Scenario s1",
+                input_tokens=1024,
+                output_tokens=256,
+                concurrency=8,
+                num_requests=8,
+                weight=1.0,
+            )
+        ],
+    )
+    digest = suite.compute_digest()
+    suite_p = tmp_path / "r30_suite.json"
+    suite_p.write_text(suite.model_dump_json(indent=2), encoding="utf-8")
+    g1_pass = [GateCaseResult(case_id="g1", kind="greedy_exact", passed=True)]
+    strict_pol = RegressionPolicy(
+        strict_evidence=True,
+        require_trusted_suite=True,
+        min_slo_pass_rate=0.99,
+    )
+
+    def _wrap(ver: str, sc: ScenarioMetrics) -> ReceiptV1:
+        return _mk_receipt(
+            ver,
+            [sc],
+            suite_id="r30_suite",
+            suite_digest=digest,
+            protocol_version="proto.v2",
+            render_fingerprint=rf1,
+            goodput=aggregate_goodput_summaries([sc]),
+            gate_cases=g1_pass,
+        )
+
+    # Incumbent: 8 reqs x 256 = 2048 tokens in 10.24s -> 200.0 TPS
+    inc_sc = aggregate_scenario_metrics(
+        suite.scenarios[0],
+        [_mk_result(completion_tokens=256, ttft_ms=100.0, tpot_ms=10.0) for _ in range(8)],
+        wall_s=10.24,
+        slo=slo,
+    )
+    assert inc_sc.total_output_tokens == 2048
+    assert inc_sc.output_tps == 200.0
+    assert inc_sc.output_cap_violations == 0
+    inc_rec = _wrap("v1", inc_sc)
+
+    # 1. Exact R30 repro: candidate claims 2560 tok/req (20480 total > 2048 legal cap) in 10.24s (2000 TPS)
+    cand_overshoot_sc = aggregate_scenario_metrics(
+        suite.scenarios[0],
+        [_mk_result(completion_tokens=2560, ttft_ms=100.0, tpot_ms=10.0) for _ in range(8)],
+        wall_s=10.24,
+        slo=slo,
+    )
+    assert cand_overshoot_sc.total_output_tokens == 20480
+    assert cand_overshoot_sc.output_cap_violations == 8
+    cand_overshoot = _wrap("v2-overshoot", cand_overshoot_sc)
+
+    v_cand_over = evaluate_verdict(
+        cand_overshoot, incumbent=inc_rec, policy=strict_pol, trusted_suite=suite
+    )
+    assert v_cand_over.status == VerdictStatus.REJECTED
+    assert v_cand_over.weighted_tps_gain_pct is None  # NEVER +900.00%!
+    assert any("OUTPUT_TOKENS_EXCEED_SCENARIO_CAP" in r for r in v_cand_over.reasons)
+    assert any(
+        a.code == "OUTPUT_TOKENS_EXCEED_SCENARIO_CAP" and a.source == "candidate"
+        for a in v_cand_over.telemetry_anomalies
+    )
+
+    # Formal CLI --strict-evidence --require-trusted-suite rejects candidate overshoot!
+    inc_p = tmp_path / "inc.json"
+    cand_over_p = tmp_path / "cand_over.json"
+    save_receipt(inc_rec, inc_p)
+    save_receipt(cand_overshoot, cand_over_p)
+    cli = CliRunner()
+    res_over = cli.invoke(
+        app,
+        [
+            "compare",
+            str(cand_over_p),
+            "--incumbent",
+            str(inc_p),
+            "--suite",
+            str(suite_p),
+            "--strict-evidence",
+            "--require-trusted-suite",
+        ],
+    )
+    assert res_over.exit_code == 1, res_over.output
+    assert "REJECTED" in res_over.output
+    assert "OUTPUT_TOKENS_EXCEED_SCENARIO_CAP" in res_over.output
+    assert "+900.00%" not in res_over.output
+
+    # 2. Tampered receipt omitting output_cap_violations (None) with total_output_tokens=2049 > 2048 -> REJECTED!
+    cand_tampered_sc = inc_sc.model_copy(
+        update={
+            "total_output_tokens": 2049,
+            "output_tps": round(2049 / 10.24, 2),
+            "output_cap_violations": None,
+        }
+    )
+    v_tampered = evaluate_verdict(
+        _wrap("v2-tampered", cand_tampered_sc),
+        incumbent=inc_rec,
+        policy=strict_pol,
+        trusted_suite=suite,
+    )
+    assert v_tampered.status == VerdictStatus.REJECTED
+    assert any("OUTPUT_TOKENS_EXCEED_SCENARIO_CAP" in r for r in v_tampered.reasons)
+
+    # 3. Symmetric incumbent overshoot (incumbent claims 20480 > 2048) -> REJECTED!
+    cand_legit_sc = aggregate_scenario_metrics(
+        suite.scenarios[0],
+        [_mk_result(completion_tokens=256, ttft_ms=100.0, tpot_ms=10.0) for _ in range(8)],
+        wall_s=round(2048 / 220.0, 4),
+        slo=slo,
+    )
+    cand_legit = _wrap("v2-legit", cand_legit_sc)
+    inc_overshoot = _wrap("v1-overshoot", cand_overshoot_sc)
+    v_inc_over = evaluate_verdict(
+        cand_legit, incumbent=inc_overshoot, policy=strict_pol, trusted_suite=suite
+    )
+    assert v_inc_over.status == VerdictStatus.REJECTED
+    assert any(
+        "OUTPUT_TOKENS_EXCEED_SCENARIO_CAP" in r and "incumbent" in r
+        for r in v_inc_over.reasons
+    )
+    assert any(
+        a.code == "OUTPUT_TOKENS_EXCEED_SCENARIO_CAP" and a.source == "incumbent"
+        for a in v_inc_over.telemetry_anomalies
+    )
+
+    # 4. Per-request overshoot caught by runner even when aggregate is under cap (1x500 + 7x100 = 1200 <= 2048)!
+    per_req_results = [
+        _mk_result(completion_tokens=500, ttft_ms=100.0, tpot_ms=10.0),
+        *[_mk_result(completion_tokens=100, ttft_ms=100.0, tpot_ms=10.0) for _ in range(7)],
+    ]
+    per_req_sc = aggregate_scenario_metrics(
+        suite.scenarios[0], per_req_results, wall_s=round(1200 / 220.0, 4), slo=slo
+    )
+    assert per_req_sc.total_output_tokens == 1200
+    assert per_req_sc.output_cap_violations == 1
+    v_per_req = evaluate_verdict(
+        _wrap("v2-per-req", per_req_sc),
+        incumbent=inc_rec,
+        policy=strict_pol,
+        trusted_suite=suite,
+    )
+    assert v_per_req.status == VerdictStatus.REJECTED
+    assert any("OUTPUT_TOKENS_EXCEED_SCENARIO_CAP" in r for r in v_per_req.reasons)
+
+    # 5. completed_requests == 0 with total_output_tokens > 0 -> REJECTED!
+    zero_comp_sc = _mk_scenario(
+        "s1",
+        tps=25.0,
+        wall_s=10.24,
+        total_output_tokens=256,
+        num_requests=8,
+        completed_requests=0,
+        completion_rate=0.0,
+        output_tokens=256,
+        prompt_tokens=1024,
+        concurrency=8,
+        prefix_hit_ratio=0.0,
+        weight=1.0,
+    )
+    v_zero_comp = evaluate_verdict(
+        _wrap("v2-zero-comp", zero_comp_sc),
+        incumbent=inc_rec,
+        policy=RegressionPolicy(),
+        trusted_suite=suite,
+    )
+    assert v_zero_comp.status == VerdictStatus.REJECTED
+    assert any("OUTPUT_TOKENS_EXCEED_SCENARIO_CAP" in r for r in v_zero_comp.reasons)
+
+    # 6. Valid control: 200 -> 220 TPS (2048 tokens, wall_s=2048/220) via formal CLI -> ACCEPTED!
+    cand_legit_p = tmp_path / "cand_legit.json"
+    save_receipt(cand_legit, cand_legit_p)
+    res_ok = cli.invoke(
+        app,
+        [
+            "compare",
+            str(cand_legit_p),
+            "--incumbent",
+            str(inc_p),
+            "--suite",
+            str(suite_p),
+            "--strict-evidence",
+            "--require-trusted-suite",
+        ],
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    assert "ACCEPTED" in res_ok.output
+    assert "+10.00%" in res_ok.output
+
+
+def test_r31_required_gate_completeness_contradictions_and_suite_digest_binding(
+    tmp_path: Path,
+) -> None:
+    """R31: required gate completeness, duplicate/contradiction checks, and suite_digest binding."""
+    rf1 = "rf1:r31-gates"
+    slo = SloSpec(ttft_ms=1000.0)
+    g1_spec = GateCaseSpec(
+        case_id="g1", kind="greedy_exact", prompt="1+1?", expected_substring="2"
+    )
+    suite = SuiteSpec(
+        suite_id="r31_suite",
+        protocol_version="proto.v2",
+        slo=slo,
+        gates=[g1_spec],
+        scenarios=[
+            ScenarioSpec(
+                scenario_id="s1",
+                title="Scenario s1",
+                input_tokens=1024,
+                output_tokens=256,
+                concurrency=8,
+                num_requests=8,
+                weight=1.0,
+            )
+        ],
+    )
+    digest = suite.compute_digest()
+
+    # 1. SuiteSpec.compute_digest() MUST bind gates AND gate_config!
+    assert digest != suite.model_copy(update={"gates": []}).compute_digest()
+    assert digest != suite.model_copy(
+        update={
+            "gates": [g1_spec.model_copy(update={"expected_substring": "3"})],
+        }
+    ).compute_digest()
+    suite_rt = suite.model_copy(
+        update={
+            "gate_config": GateConfig(
+                health_generate_probe=True,
+                require_zero_recompilations=True,
+                kv_checksum_ref="kv_ref.json",
+            )
+        }
+    )
+    assert digest != suite_rt.compute_digest()
+    assert suite_rt.required_gate_ids() == [
+        "g1",
+        "health_generate_probe",
+        "zero_runtime_recompilations",
+        "kv_checksum_parity",
+    ]
+
+    suite_p = tmp_path / "r31_suite.json"
+    suite_p.write_text(suite.model_dump_json(indent=2), encoding="utf-8")
+    inc_sc = _mk_strict_scenario("s1", tps=200.0, wall_s=10.24, slo=slo)
+    cand_sc = _mk_strict_scenario("s1", tps=220.0, wall_s=round(2048 / 220.0, 4), slo=slo)
+    g1_pass = GateCaseResult(case_id="g1", kind="greedy_exact", passed=True)
+    g1_fail = GateCaseResult(case_id="g1", kind="greedy_exact", passed=False, reason="wrong")
+
+    def _mk_r31(ver: str, sc: ScenarioMetrics, gates: GateSuiteResult) -> ReceiptV1:
+        return ReceiptV1(
+            run_id=f"run-{ver}",
+            suite_id="r31_suite",
+            suite_digest=digest,
+            protocol_version="proto.v2",
+            fingerprint=EngineFingerprint(
+                engine="xengine",
+                version=ver,
+                model="Qwen/Qwen3-32B",
+                hardware="sm120",
+                tp_size=2,
+                render_fingerprint=rf1,
+            ),
+            gates=gates,
+            scenarios=[sc],
+            goodput=aggregate_goodput_summaries([sc]),
+        )
+
+    inc_ok = _mk_r31("v1", inc_sc, GateSuiteResult(passed=True, cases=[g1_pass], failed_case_ids=[]))
+    cand_ok = _mk_r31("v2", cand_sc, GateSuiteResult(passed=True, cases=[g1_pass], failed_case_ids=[]))
+    inc_p = tmp_path / "inc_ok.json"
+    cand_ok_p = tmp_path / "cand_ok.json"
+    save_receipt(inc_ok, inc_p)
+    save_receipt(cand_ok, cand_ok_p)
+
+    cli = CliRunner()
+    # 2. Control: g1 passed -> ACCEPTED via formal CLI --strict-evidence --require-trusted-suite
+    res_ok = cli.invoke(
+        app,
+        [
+            "compare",
+            str(cand_ok_p),
+            "--incumbent",
+            str(inc_p),
+            "--suite",
+            str(suite_p),
+            "--strict-evidence",
+            "--require-trusted-suite",
+        ],
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    assert "ACCEPTED" in res_ok.output
+    assert "Gates**: PASS (1/1)" in res_ok.output
+
+    # 3. R31(a): Missing g1 (cases=[], passed=True -> PASS 0/0) -> REJECTED!
+    cand_empty = _mk_r31("v2-empty", cand_sc, GateSuiteResult(passed=True, cases=[], failed_case_ids=[]))
+    cand_empty_p = tmp_path / "cand_empty.json"
+    save_receipt(cand_empty, cand_empty_p)
+    res_empty = cli.invoke(
+        app,
+        [
+            "compare",
+            str(cand_empty_p),
+            "--incumbent",
+            str(inc_p),
+            "--suite",
+            str(suite_p),
+            "--strict-evidence",
+            "--require-trusted-suite",
+        ],
+    )
+    assert res_empty.exit_code == 1, res_empty.output
+    assert "REJECTED" in res_empty.output
+    assert "MISSING_REQUIRED_GATE" in res_empty.output
+    assert "EMPTY_GATE_EVIDENCE" in res_empty.output
+    assert "Gates**: FAIL (0/0)" in res_empty.output
+
+    # 4. R31(b): Contradictory cases=[], failed_case_ids=["g1"], passed=True -> REJECTED!
+    cand_contra = _mk_r31(
+        "v2-contra", cand_sc, GateSuiteResult(passed=True, cases=[], failed_case_ids=["g1"])
+    )
+    cand_contra_p = tmp_path / "cand_contra.json"
+    save_receipt(cand_contra, cand_contra_p)
+    res_contra = cli.invoke(
+        app,
+        [
+            "compare",
+            str(cand_contra_p),
+            "--incumbent",
+            str(inc_p),
+            "--suite",
+            str(suite_p),
+            "--strict-evidence",
+            "--require-trusted-suite",
+        ],
+    )
+    assert res_contra.exit_code == 1, res_contra.output
+    assert "REJECTED" in res_contra.output
+    assert "CONTRADICTORY_GATE_SUMMARY" in res_contra.output
+
+    # 5. Contradictory failed_case_ids disagreeing with cases -> REJECTED!
+    strict_pol = RegressionPolicy(strict_evidence=True, require_trusted_suite=True)
+    cand_contra2 = _mk_r31(
+        "v2-contra2", cand_sc, GateSuiteResult(passed=True, cases=[g1_fail], failed_case_ids=[])
+    )
+    v_c2 = evaluate_verdict(cand_contra2, incumbent=inc_ok, policy=strict_pol, trusted_suite=suite)
+    assert v_c2.status == VerdictStatus.REJECTED
+    assert any("CONTRADICTORY_GATE_SUMMARY" in r for r in v_c2.reasons)
+
+    cand_contra3 = _mk_r31(
+        "v2-contra3", cand_sc, GateSuiteResult(passed=False, cases=[g1_pass], failed_case_ids=["g1"])
+    )
+    v_c3 = evaluate_verdict(cand_contra3, incumbent=inc_ok, policy=strict_pol, trusted_suite=suite)
+    assert v_c3.status == VerdictStatus.REJECTED
+    assert any("CONTRADICTORY_GATE_SUMMARY" in r for r in v_c3.reasons)
+
+    # 6. Duplicate g1 in gates.cases -> DUPLICATE_GATE_RESULT -> REJECTED!
+    cand_dup = _mk_r31(
+        "v2-dup", cand_sc, GateSuiteResult(passed=True, cases=[g1_pass, g1_pass], failed_case_ids=[])
+    )
+    cand_dup_p = tmp_path / "cand_dup.json"
+    save_receipt(cand_dup, cand_dup_p)
+    res_dup = cli.invoke(
+        app,
+        [
+            "compare",
+            str(cand_dup_p),
+            "--incumbent",
+            str(inc_p),
+            "--suite",
+            str(suite_p),
+            "--strict-evidence",
+            "--require-trusted-suite",
+        ],
+    )
+    assert res_dup.exit_code == 1, res_dup.output
+    assert "REJECTED" in res_dup.output
+    assert "DUPLICATE_GATE_RESULT" in res_dup.output
+
+    # 7. Runtime gate_config gates required on trusted_suite -> missing fails, all present passes
+    rt_digest = suite_rt.compute_digest()
+    all_rt_cases = [
+        g1_pass,
+        GateCaseResult(case_id="health_generate_probe", kind="health_generate_probe", passed=True),
+        GateCaseResult(
+            case_id="zero_runtime_recompilations", kind="zero_runtime_recompilations", passed=True
+        ),
+        GateCaseResult(case_id="kv_checksum_parity", kind="kv_checksum_parity", passed=True),
+    ]
+    inc_rt = inc_ok.model_copy(
+        update={
+            "suite_digest": rt_digest,
+            "gates": GateSuiteResult(passed=True, cases=all_rt_cases, failed_case_ids=[]),
+        }
+    )
+    cand_rt_missing = cand_ok.model_copy(
+        update={
+            "suite_digest": rt_digest,
+            "gates": GateSuiteResult(passed=True, cases=[g1_pass], failed_case_ids=[]),
+        }
+    )
+    v_rt_miss = evaluate_verdict(
+        cand_rt_missing, incumbent=inc_rt, policy=strict_pol, trusted_suite=suite_rt
+    )
+    assert v_rt_miss.status == VerdictStatus.REJECTED
+    assert any(
+        "MISSING_REQUIRED_GATE" in r and "zero_runtime_recompilations" in r
+        for r in v_rt_miss.reasons
+    )
+    cand_rt_ok = cand_ok.model_copy(
+        update={
+            "suite_digest": rt_digest,
+            "gates": GateSuiteResult(passed=True, cases=all_rt_cases, failed_case_ids=[]),
+        }
+    )
+    v_rt_ok = evaluate_verdict(
+        cand_rt_ok, incumbent=inc_rt, policy=strict_pol, trusted_suite=suite_rt
+    )
+    assert v_rt_ok.status == VerdictStatus.ACCEPTED, v_rt_ok.reasons
+
+    # 8. Strict mode without trusted_suite still rejects empty gates (PASS 0/0)
+    v_strict_empty = evaluate_verdict(
+        cand_empty, incumbent=inc_ok, policy=RegressionPolicy(strict_evidence=True)
+    )
+    assert v_strict_empty.status == VerdictStatus.REJECTED
+    assert any("EMPTY_GATE_EVIDENCE" in r for r in v_strict_empty.reasons)
+
+    # 9. Non-strict legacy control (cases=[], passed=True, no trusted_suite) stays backward-compatible
+    legacy_inc = _mk_r31("v1-leg", inc_sc, GateSuiteResult(passed=True, cases=[], failed_case_ids=[]))
+    legacy_cand = _mk_r31("v2-leg", cand_sc, GateSuiteResult(passed=True, cases=[], failed_case_ids=[]))
+    v_leg = evaluate_verdict(legacy_cand, incumbent=legacy_inc, policy=RegressionPolicy())
+    assert v_leg.status == VerdictStatus.ACCEPTED
+
+
+def test_r33_irreversible_sticky_multiframe_sse_abort_and_error_events() -> None:
+    """R33: irreversible sticky multi-frame SSE abort & top-level error handling matching Nebula 1:1."""
+    slo = SloSpec(ttft_ms=1000.0)
+    payload_box: dict[str, bytes] = {"body": b""}
+
+    class MultiFrameSSEHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(payload_box["body"])
+            self.wfile.flush()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), MultiFrameSSEHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        client = OpenAIEndpointClient(f"http://127.0.0.1:{srv.server_address[1]}", "mock-m")
+
+        # 1. stop -> [DONE] (benign null error & null finish_reason first) -> ok=True, 100%
+        payload_box["body"] = (
+            b'data: {"choices":[{"delta":{"content":"hi "},"finish_reason":null}],"error":null}\n\n'
+            b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],'
+            b'"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        r1 = client.chat_completion("hi", max_tokens=4, stream=True)
+        assert r1.ok is True and r1.stream_aborted is False and r1.finish_reason == "stop"
+        assert compute_goodput_summary([r1], wall_s=max(1e-4, r1.wall_s), slo=slo).slo_pass_rate == 1.0
+
+        # 2. abort -> [DONE] -> ok=False, 0%
+        payload_box["body"] = (
+            b'data: {"choices":[{"delta":{"content":"hi "},"finish_reason":"abort"}],'
+            b'"usage":{"prompt_tokens":10,"completion_tokens":1}}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        r2 = client.chat_completion("hi", max_tokens=4, stream=True)
+        assert r2.ok is False and r2.stream_aborted is True and r2.finish_reason == "abort"
+        assert compute_goodput_summary([r2], wall_s=max(1e-4, r2.wall_s), slo=slo).slo_pass_rate == 0.0
+
+        # 3. stop -> EOF (no [DONE]) -> ok=False, 0%
+        payload_box["body"] = (
+            b'data: {"choices":[{"delta":{"content":"hi "}}]}\n\n'
+            b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],'
+            b'"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n'
+        )
+        r3 = client.chat_completion("hi", max_tokens=4, stream=True)
+        assert r3.ok is False and r3.stream_aborted is True and r3.stream_done is False
+        assert compute_goodput_summary([r3], wall_s=max(1e-4, r3.wall_s), slo=slo).slo_pass_rate == 0.0
+
+        # 4. R33 exact repro: abort -> stop -> [DONE] MUST remain aborted (irreversible sticky!)
+        payload_box["body"] = (
+            b'data: {"choices":[{"delta":{"content":"hi "},"finish_reason":"abort"}]}\n\n'
+            b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],'
+            b'"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        r4 = client.chat_completion("hi", max_tokens=4, stream=True)
+        assert r4.ok is False
+        assert r4.stream_aborted is True
+        assert r4.stream_done is True
+        assert r4.finish_reason == "abort"
+        assert "abort" in r4.error.lower()
+        assert compute_goodput_summary([r4], wall_s=max(1e-4, r4.wall_s), slo=slo).slo_pass_rate == 0.0
+
+        # 5. R33 exact repro: stop -> {"error": {"message": "oom"}} -> [DONE] MUST fail!
+        payload_box["body"] = (
+            b'data: {"choices":[{"delta":{"content":"hi "}}]}\n\n'
+            b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],'
+            b'"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n'
+            b'data: {"error":{"message":"oom"}}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        r5 = client.chat_completion("hi", max_tokens=4, stream=True)
+        assert r5.ok is False
+        assert r5.stream_aborted is True
+        assert r5.stream_done is True
+        assert "oom" in r5.error.lower()
+        assert compute_goodput_summary([r5], wall_s=max(1e-4, r5.wall_s), slo=slo).slo_pass_rate == 0.0
+
+        # 6. SSE `event: error` frame followed by normal chunk & [DONE] MUST remain failed!
+        payload_box["body"] = (
+            b"event: error\n"
+            b'data: {"message":"upstream cuda error"}\n\n'
+            b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],'
+            b'"usage":{"prompt_tokens":10,"completion_tokens":1}}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        r6 = client.chat_completion("hi", max_tokens=4, stream=True)
+        assert r6.ok is False
+        assert r6.stream_aborted is True
+        assert "error" in r6.error.lower()
+        assert compute_goodput_summary([r6], wall_s=max(1e-4, r6.wall_s), slo=slo).slo_pass_rate == 0.0
+
+        # 7. JSON type="response.failed" & SSE event: response.incomplete -> ok=False
+        for body in (
+            (
+                b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],'
+                b'"usage":{"prompt_tokens":10,"completion_tokens":1}}\n\n'
+                b'data: {"type":"response.failed","response":{"status":"failed"}}\n\n'
+                b"data: [DONE]\n\n"
+            ),
+            (
+                b"event: response.incomplete\n"
+                b'data: {"reason":"max_output_tokens"}\n\n'
+                b"data: [DONE]\n\n"
+            ),
+        ):
+            payload_box["body"] = body
+            r_ev = client.chat_completion("hi", max_tokens=4, stream=True)
+            assert r_ev.ok is False and r_ev.stream_aborted is True
+
+        # 8. delta.stop_reason="cancelled" or secondary choice finish_reason="timeout" -> sticky abort!
+        payload_box["body"] = (
+            b'data: {"choices":[{"delta":{"content":"a","stop_reason":"cancelled"}}]}\n\n'
+            b'data: {"choices":[{"delta":{"content":"b"},"finish_reason":"stop"}],'
+            b'"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        r8 = client.chat_completion("hi", max_tokens=4, stream=True)
+        assert r8.ok is False and r8.stream_aborted is True and r8.finish_reason == "cancelled"
     finally:
         srv.shutdown()

@@ -550,6 +550,11 @@ def aggregate_scenario_metrics(
     all_itls = [x for r in ok_res for x in r.itl_ms]
     all_sse_gaps = [x for r in ok_res for x in r.sse_gap_ms]
     tot_out = sum(r.completion_tokens for r in ok_res)
+    output_cap_violations = (
+        sum(1 for r in ok_res if r.completion_tokens > spec.output_tokens)
+        if spec.output_tokens > 0
+        else 0
+    )
 
     intervals = [
         (r.first_token_ts, r.last_token_ts)
@@ -595,6 +600,7 @@ def aggregate_scenario_metrics(
         wall_s=wall_s_stored,
         completion_rate=completion_rate,
         error_rate=error_rate,
+        output_cap_violations=output_cap_violations,
         prompt_tokens=spec.input_tokens,
         output_tokens=spec.output_tokens,
         concurrency=spec.concurrency,

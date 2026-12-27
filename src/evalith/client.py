@@ -10,6 +10,22 @@ from dataclasses import dataclass, field
 
 from evalith.telemetry import extract_render_fingerprint_from_prometheus
 
+_ABORT_FINISH_REASONS: frozenset[str] = frozenset({
+    "abort",
+    "aborted",
+    "error",
+    "cancelled",
+    "canceled",
+    "failed",
+    "timeout",
+})
+
+_ERROR_SSE_EVENT_TYPES: frozenset[str] = frozenset({
+    "error",
+    "response.failed",
+    "response.incomplete",
+})
+
 
 def validate_token_count(value: object) -> int:
     if type(value) is not int or value < 0:
@@ -459,19 +475,70 @@ class OpenAIEndpointClient:
         saw_usage_completion = False
         calls: dict[int, dict] = {}
         finish_reason = ""
+        current_event_type = ""
+        seen_abort_finish = False
+        abort_finish_reason = ""
+        seen_error_event = False
+        stream_error_detail = ""
         done = reported_cache = False
 
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
             status = resp.status
             for raw in resp:
                 line = raw.decode("utf-8", errors="ignore").strip()
+                if not line:
+                    current_event_type = ""
+                    continue
+                if line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    current_event_type = line[6:].strip().lower()
+                    if current_event_type in _ERROR_SSE_EVENT_TYPES:
+                        seen_error_event = True
+                        if not stream_error_detail:
+                            stream_error_detail = f"SSE event={current_event_type!r}"
+                    continue
                 if not line.startswith("data:"):
                     continue
                 payload_str = line[5:].strip()
                 if payload_str == "[DONE]":
                     done = True
                     break
-                data = json.loads(payload_str)
+                if current_event_type in _ERROR_SSE_EVENT_TYPES:
+                    seen_error_event = True
+                    if not stream_error_detail or stream_error_detail.startswith("SSE event="):
+                        stream_error_detail = f"SSE event={current_event_type!r}: {payload_str[:200]}"
+                try:
+                    data = json.loads(payload_str)
+                except json.JSONDecodeError:
+                    if seen_error_event:
+                        continue
+                    raise
+                if not isinstance(data, dict):
+                    continue
+
+                err_obj = data.get("error")
+                if (
+                    err_obj is not None
+                    and err_obj != ""
+                    and err_obj != {}
+                    and err_obj != []
+                    and err_obj is not False
+                ):
+                    seen_error_event = True
+                    if isinstance(err_obj, dict):
+                        err_msg = str(err_obj.get("message") or err_obj.get("type") or err_obj)
+                    else:
+                        err_msg = str(err_obj)
+                    if not stream_error_detail:
+                        stream_error_detail = f"stream error: {err_msg[:200]}"
+
+                payload_type = str(data.get("type") or "").strip().lower()
+                if payload_type in _ERROR_SSE_EVENT_TYPES:
+                    seen_error_event = True
+                    if not stream_error_detail:
+                        stream_error_detail = f"stream event type={payload_type!r}"
+
                 usage = data.get("usage")
                 chunk_usage_delta: int | None = None
                 if isinstance(usage, dict) and usage:
@@ -488,6 +555,20 @@ class OpenAIEndpointClient:
                         reported_cache = True
                         cached = validate_token_count(c_val)
                 choices = data.get("choices") or []
+                for ch in choices:
+                    if not isinstance(ch, dict):
+                        continue
+                    ch_delta = ch.get("delta") or {}
+                    for reason_val in (
+                        ch.get("finish_reason"),
+                        ch.get("stop_reason"),
+                        ch_delta.get("stop_reason") if isinstance(ch_delta, dict) else None,
+                    ):
+                        if isinstance(reason_val, str) and reason_val.strip():
+                            if reason_val.strip().lower() in _ABORT_FINISH_REASONS:
+                                seen_abort_finish = True
+                                if not abort_finish_reason:
+                                    abort_finish_reason = reason_val.strip()
                 has_content_delta = False
                 if choices:
                     choice0 = choices[0]
@@ -546,23 +627,22 @@ class OpenAIEndpointClient:
             completion_tokens=out_toks,
             chunk_token_counts=chunk_token_counts,
         )
-        aborted_finish = finish_reason.strip().lower() in {
-            "abort",
-            "aborted",
-            "error",
-            "cancelled",
-            "canceled",
-            "failed",
-            "timeout",
-        }
-        stream_aborted = (not done) or aborted_finish or not (200 <= status < 300)
+        effective_finish_reason = abort_finish_reason if seen_abort_finish else finish_reason
+        stream_aborted = (
+            seen_abort_finish
+            or seen_error_event
+            or (not done)
+            or not (200 <= status < 300)
+        )
         ok = (200 <= status < 300) and not stream_aborted
         error_msg = ""
         if not ok:
             if not (200 <= status < 300):
                 error_msg = f"HTTP {status}"
-            elif aborted_finish:
-                error_msg = f"stream aborted (finish_reason={finish_reason!r})"
+            elif seen_abort_finish:
+                error_msg = f"stream aborted (finish_reason={abort_finish_reason!r})"
+            elif seen_error_event:
+                error_msg = stream_error_detail or "stream error event"
             elif not done:
                 error_msg = "stream ended without [DONE]"
         return ChatCompletionResult(
@@ -581,7 +661,7 @@ class OpenAIEndpointClient:
             last_token_ts=t_last,
             error=error_msg,
             tool_calls=[calls[i] for i in sorted(calls)],
-            finish_reason=finish_reason,
+            finish_reason=effective_finish_reason,
             stream_done=done,
             reported_usage=in_toks > 0 and reported_usage,
             reported_cache=reported_cache,

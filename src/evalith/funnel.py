@@ -324,6 +324,8 @@ def run_multi_fidelity_funnel(
             probe_suite = SuiteSpec(
                 suite_id=suite.suite_id,
                 protocol_version=suite.protocol_version,
+                gates=suite.gates,
+                gate_config=suite.gate_config,
                 slo=suite.slo,
                 scenarios=probe_scenarios,
                 cold_jit_ratio_threshold=suite.cold_jit_ratio_threshold,

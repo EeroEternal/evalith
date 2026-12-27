@@ -183,6 +183,37 @@ def detect_telemetry_anomalies(
     """Detect broken streaming timing (e.g., missed reasoning delta keys or buffered SSE)."""
     anomalies: list[TelemetryAnomaly] = []
     for sc in scenarios:
+        if sc.output_cap_violations is not None and sc.output_cap_violations > 0:
+            anomalies.append(
+                TelemetryAnomaly(
+                    scenario_id=sc.scenario_id,
+                    code="OUTPUT_TOKENS_EXCEED_SCENARIO_CAP",
+                    source=source,
+                    message=(
+                        f"{sc.scenario_id} ({source}): {sc.output_cap_violations} request(s) "
+                        f"exceeded per-request output_tokens cap ({sc.output_tokens})."
+                    ),
+                )
+            )
+        elif (
+            sc.output_tokens is not None
+            and sc.output_tokens > 0
+            and sc.completed_requests >= 0
+            and sc.total_output_tokens > sc.completed_requests * sc.output_tokens
+        ):
+            anomalies.append(
+                TelemetryAnomaly(
+                    scenario_id=sc.scenario_id,
+                    code="OUTPUT_TOKENS_EXCEED_SCENARIO_CAP",
+                    source=source,
+                    message=(
+                        f"{sc.scenario_id} ({source}): total_output_tokens={sc.total_output_tokens} "
+                        f"exceeds completed_requests({sc.completed_requests}) * "
+                        f"output_tokens({sc.output_tokens}) = "
+                        f"{sc.completed_requests * sc.output_tokens}."
+                    ),
+                )
+            )
         if sc.completed_requests <= 0:
             continue
         if sc.total_output_tokens <= 0:
@@ -982,6 +1013,64 @@ def _stage_evidence_consistency(ctx: _VerdictContext) -> None:
                 else:
                     tps_store[sc.scenario_id] = sc.output_tps if math.isfinite(sc.output_tps) else None
 
+            # 2a-cap. Physical output token ceiling enforcement on BOTH sides (R30).
+            cap_violated = False
+            if sc.output_cap_violations is not None and sc.output_cap_violations > 0:
+                cap_violated = True
+                _record_violation(
+                    ctx,
+                    scenario_id=sc.scenario_id,
+                    code="OUTPUT_TOKENS_EXCEED_SCENARIO_CAP",
+                    source=side_label,
+                    message=(
+                        f"OUTPUT_TOKENS_EXCEED_SCENARIO_CAP ({label}): "
+                        f"{sc.output_cap_violations} request(s) exceeded per-request "
+                        "max output_tokens cap."
+                    ),
+                )
+
+            if sc.completed_requests == 0 and sc.total_output_tokens > 0:
+                cap_violated = True
+                _record_violation(
+                    ctx,
+                    scenario_id=sc.scenario_id,
+                    code="OUTPUT_TOKENS_EXCEED_SCENARIO_CAP",
+                    source=side_label,
+                    message=(
+                        f"OUTPUT_TOKENS_EXCEED_SCENARIO_CAP ({label}): "
+                        f"total_output_tokens={sc.total_output_tokens} > 0 with "
+                        "completed_requests=0."
+                    ),
+                )
+            else:
+                trusted_spec = ctx.trusted_map.get(sc.scenario_id)
+                if trusted_spec is not None and trusted_spec.output_tokens > 0:
+                    max_output_per_req: int | None = trusted_spec.output_tokens
+                elif sc.output_tokens is not None and sc.output_tokens > 0:
+                    max_output_per_req = sc.output_tokens
+                else:
+                    max_output_per_req = None
+
+                if max_output_per_req is not None and sc.completed_requests >= 0:
+                    max_total_tokens = sc.completed_requests * max_output_per_req
+                    if sc.total_output_tokens > max_total_tokens:
+                        cap_violated = True
+                        _record_violation(
+                            ctx,
+                            scenario_id=sc.scenario_id,
+                            code="OUTPUT_TOKENS_EXCEED_SCENARIO_CAP",
+                            source=side_label,
+                            message=(
+                                f"OUTPUT_TOKENS_EXCEED_SCENARIO_CAP ({label}): "
+                                f"total_output_tokens={sc.total_output_tokens} exceeds physical "
+                                f"ceiling completed_requests({sc.completed_requests}) * "
+                                f"max_output_tokens({max_output_per_req}) = {max_total_tokens}."
+                            ),
+                        )
+
+            if cap_violated:
+                tps_store[sc.scenario_id] = None
+
             # 2b. completion_rate / error_rate / failed_requests consistency (R23).
             if sc.failed_requests is not None:
                 if sc.failed_requests < 0 or sc.completed_requests + sc.failed_requests != sc.num_requests:
@@ -1657,12 +1746,19 @@ def _stage_correctness_gates(ctx: _VerdictContext) -> None:
             ctx.cand_anomalies.append(existing)
             seen_anom.add(key)
 
-    ctx.all_anomalies = [
+    merged_anomalies: list[TelemetryAnomaly] = []
+    merged_keys: set[tuple[str, str, str]] = set()
+    for anom in (
         *ctx.cand_anomalies,
         *ctx.inc_anomalies,
         *ctx.comp_anomalies,
         *ctx.all_anomalies,
-    ]
+    ):
+        key = (anom.source, anom.scenario_id, anom.code)
+        if key not in merged_keys:
+            merged_anomalies.append(anom)
+            merged_keys.add(key)
+    ctx.all_anomalies = merged_anomalies
     ctx.cand_bad_sids = {a.scenario_id for a in ctx.cand_anomalies}
     ctx.inc_bad_sids = {a.scenario_id for a in ctx.inc_anomalies}
     ctx.comp_bad_sids = {a.scenario_id for a in ctx.comp_anomalies}
@@ -1727,9 +1823,146 @@ def _stage_correctness_gates(ctx: _VerdictContext) -> None:
             f"RENDER_FINGERPRINT_MISMATCH (competitor): candidate={cand_rf!r} != competitor={comp_rf!r}."
         )
 
-    # Gate pass enforcement (accuracy/APC + wired runtime gates).
+    # Gate pass, internal consistency, and required-gate completeness enforcement (R31).
+    required_gate_ids = (
+        ctx.trusted_suite.required_gate_ids() if ctx.trusted_suite is not None else []
+    )
+
+    def _validate_side_gates(
+        side_label: Literal["candidate", "incumbent"],
+        receipt: ReceiptV1,
+    ) -> bool:
+        """Validate GateSuiteResult consistency & required gate coverage; return True if invalid."""
+        gates = receipt.gates
+        invalid = False
+
+        seen_gate_ids: set[str] = set()
+        dup_gate_ids: set[str] = set()
+        case_map: dict[str, bool] = {}
+        for case in gates.cases:
+            if case.case_id in seen_gate_ids:
+                dup_gate_ids.add(case.case_id)
+            seen_gate_ids.add(case.case_id)
+            # If duplicated, any failed entry taints pass state.
+            case_map[case.case_id] = case_map.get(case.case_id, True) and case.passed
+
+        if dup_gate_ids:
+            invalid = True
+            _record_violation(
+                ctx,
+                scenario_id="gates",
+                code="DUPLICATE_GATE_RESULT",
+                source=side_label,
+                message=(
+                    f"DUPLICATE_GATE_RESULT ({side_label}): duplicate gate case_id(s): "
+                    f"{', '.join(sorted(dup_gate_ids))}."
+                ),
+            )
+
+        actual_failed = {c.case_id for c in gates.cases if not c.passed}
+        declared_failed = set(gates.failed_case_ids)
+        if gates.passed and (bool(gates.failed_case_ids) or bool(actual_failed)):
+            invalid = True
+            _record_violation(
+                ctx,
+                scenario_id="gates",
+                code="CONTRADICTORY_GATE_SUMMARY",
+                source=side_label,
+                message=(
+                    f"CONTRADICTORY_GATE_SUMMARY ({side_label}): gates.passed=True contradicts "
+                    f"failed_case_ids={sorted(declared_failed)} / failing_cases={sorted(actual_failed)}."
+                ),
+            )
+        elif gates.cases and declared_failed != actual_failed:
+            invalid = True
+            _record_violation(
+                ctx,
+                scenario_id="gates",
+                code="CONTRADICTORY_GATE_SUMMARY",
+                source=side_label,
+                message=(
+                    f"CONTRADICTORY_GATE_SUMMARY ({side_label}): failed_case_ids="
+                    f"{sorted(declared_failed)} disagrees with failing cases={sorted(actual_failed)}."
+                ),
+            )
+        elif not gates.passed and gates.cases and not actual_failed and not declared_failed:
+            invalid = True
+            _record_violation(
+                ctx,
+                scenario_id="gates",
+                code="CONTRADICTORY_GATE_SUMMARY",
+                source=side_label,
+                message=(
+                    f"CONTRADICTORY_GATE_SUMMARY ({side_label}): gates.passed=False with "
+                    f"all {len(gates.cases)} gate case(s) passing and empty failed_case_ids."
+                ),
+            )
+
+        if pol.require_gates_pass:
+            enforce_required = side_label == "candidate" or pol.strict_evidence
+            if enforce_required and required_gate_ids:
+                missing_req = [gid for gid in required_gate_ids if gid not in case_map]
+                if missing_req:
+                    invalid = True
+                    _record_violation(
+                        ctx,
+                        scenario_id="gates",
+                        code="MISSING_REQUIRED_GATE",
+                        source=side_label,
+                        message=(
+                            f"MISSING_REQUIRED_GATE ({side_label}): required gate(s) missing from "
+                            f"gates.cases: {', '.join(missing_req)}."
+                        ),
+                    )
+                if side_label == "incumbent":
+                    failed_req = [
+                        gid for gid in required_gate_ids if gid in case_map and not case_map[gid]
+                    ]
+                    if failed_req:
+                        invalid = True
+                        _record_violation(
+                            ctx,
+                            scenario_id="gates",
+                            code=None,
+                            source=side_label,
+                            message=(
+                                f"Incumbent required gate(s) failed: {', '.join(failed_req)}."
+                            ),
+                        )
+
+            if pol.strict_evidence and len(gates.cases) == 0:
+                invalid = True
+                _record_violation(
+                    ctx,
+                    scenario_id="gates",
+                    code="EMPTY_GATE_EVIDENCE",
+                    source=side_label,
+                    message=(
+                        f"EMPTY_GATE_EVIDENCE ({side_label}): gates.cases is empty "
+                        "(PASS 0/0 is forbidden under strict_evidence)."
+                    ),
+                )
+
+        return invalid
+
+    cand_gate_invalid = _validate_side_gates("candidate", candidate)
+    if incumbent is not None:
+        _validate_side_gates("incumbent", incumbent)
+        if pol.strict_evidence and pol.require_gates_pass:
+            inc_failed_objs = [c for c in incumbent.gates.cases if not c.passed]
+            if inc_failed_objs or not incumbent.gates.passed:
+                ctx.any_regression = True
+                inc_detail = (
+                    ", ".join(c.case_id for c in inc_failed_objs)
+                    if inc_failed_objs
+                    else ", ".join(incumbent.gates.failed_case_ids) or "gates.passed=False"
+                )
+                ctx.reasons.append(f"Incumbent correctness/APC gate failed: {inc_detail}")
+
     failed_case_objs = [c for c in candidate.gates.cases if not c.passed]
-    ctx.gates_effectively_passed = candidate.gates.passed and not failed_case_objs
+    ctx.gates_effectively_passed = (
+        candidate.gates.passed and not failed_case_objs and not cand_gate_invalid
+    )
     if failed_case_objs:
         ctx.any_regression = True
         detail = ", ".join(
@@ -2250,7 +2483,7 @@ def render_markdown_report(
         "",
         f"- **Candidate**: `{fp.engine} {fp.version}` | `{fp.model}` | `{fp.hardware}` (`TP={fp.tp_size}`)",
         f"- **Suite**: `{candidate.suite_id}` | **Run ID**: `{candidate.run_id}`",
-        f"- **Gates**: {'PASS' if candidate.gates.passed else 'FAIL'} "
+        f"- **Gates**: {'PASS' if verdict.gates_passed else 'FAIL'} "
         f"({sum(1 for c in candidate.gates.cases if c.passed)}/{len(candidate.gates.cases)})",
     ]
     if candidate.render_fingerprint:
