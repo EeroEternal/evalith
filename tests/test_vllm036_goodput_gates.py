@@ -2678,6 +2678,40 @@ def test_r23_recompute_output_tps_and_completion_rate_both_sides() -> None:
 
     inc_valid = _wrap("v1", _mk_r23_sc(tps=200.0, wall_s=10.24, total_output_tokens=2048))
 
+    # A declared difference within validation tolerance must never earn a gain.
+    for baseline, candidate in [(200.0, 202.0), (198.0, 202.0), (198.0, 200.0)]:
+        old = _mk_r23_sc(tps=baseline)
+        new = _mk_r23_sc(tps=candidate)
+        assert old.goodput and new.goodput
+        old.goodput.goodput_qps = 0.776
+        new.goodput.goodput_qps = 0.787
+        verdict = evaluate_verdict(
+            _wrap("new", new), incumbent=_wrap("old", old), policy=strict_pol, trusted_suite=suite
+        )
+        assert verdict.status == VerdictStatus.REJECTED
+        assert verdict.weighted_tps_gain_pct == verdict.weighted_goodput_gain_pct == 0.0
+        delta = verdict.deltas[0]
+        assert delta.candidate_tps == delta.incumbent_tps == 200.0
+        assert delta.candidate_goodput_qps == delta.incumbent_goodput_qps == round(8 / 10.24, 4)
+
+    # A summary at the threshold cannot mask counts just below it.
+    counts = _mk_r23_sc(
+        tps=220.0, wall_s=round(2048 / 220.0, 4), completed_requests=7,
+        failed_requests=1, completion_rate=0.8755,
+    )
+    assert counts.goodput
+    counts.goodput.slo_pass_rate = 0.8755
+    count_policy = RegressionPolicy(
+        strict_evidence=True, min_completion_rate=0.8755, min_slo_pass_rate=0.8755,
+    )
+    result = evaluate_verdict(
+        _wrap("rates", counts), incumbent=inc_valid, policy=count_policy, trusted_suite=suite,
+    )
+    assert result.status == VerdictStatus.REJECTED
+    assert result.deltas[0].candidate_slo_pass_rate == 0.875
+    assert any("completion_rate=0.875" in reason for reason in result.reasons)
+    assert any("SLO pass rate=0.875" in reason for reason in result.reasons)
+
     # 1. Exact R23 repro: inflated candidate output_tps (200 -> 2000) with unchanged tokens/wall -> REJECTED
     cand_inflated = _wrap("v2-inflated", _mk_r23_sc(tps=2000.0, wall_s=10.24, total_output_tokens=2048))
     v_inf = evaluate_verdict(cand_inflated, incumbent=inc_valid, policy=strict_pol, trusted_suite=suite)

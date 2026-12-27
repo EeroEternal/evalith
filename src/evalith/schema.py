@@ -515,6 +515,13 @@ class ScenarioMetrics(BaseModel):
     stream_active_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     effective_concurrency_max: int | None = None
 
+    @property
+    def measured_output_tps(self) -> float | None:
+        """Recompute from the recorded counters at the runner's output precision."""
+        if not math.isfinite(self.wall_s) or self.wall_s <= 0 or self.total_output_tokens < 0:
+            return None
+        return round(self.total_output_tokens / self.wall_s, 2)
+
     @model_validator(mode="after")
     def _sync_effective_concurrency_mean(self) -> ScenarioMetrics:
         legacy = self.effective_concurrency_mean

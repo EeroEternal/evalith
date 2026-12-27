@@ -27,6 +27,10 @@ from evalith.schema import (
 )
 
 
+def _pass_rate(gp: GoodputSummary) -> float:
+    return gp.slo_passing_requests / gp.total_requests if gp.total_requests > 0 else 0.0
+
+
 def _pct_change(new: float, old: float | None) -> float | None:
     if old is None or old <= 0.0:
         return None
@@ -122,10 +126,11 @@ def _weighted_receipt_tps(
     num = 0.0
     den = 0.0
     for sc in receipt.scenarios:
-        if sc.scenario_id not in scenario_ids or sc.output_tps <= 0.0:
+        tps = sc.measured_output_tps
+        if sc.scenario_id not in scenario_ids or tps is None or tps <= 0.0:
             continue
         w = float(weights.get(sc.scenario_id, 1.0))
-        num += w * sc.output_tps
+        num += w * tps
         den += w
     if den <= 0.0:
         return None
@@ -144,7 +149,7 @@ def detect_receipt_baseline_drift(
     max_cluster_spread_pct: float = 2.2,
 ) -> BaselineDriftAssessment:
     """Run systematic baseline drift detection directly over saved ReceiptV1 artifacts."""
-    inc_ids = {s.scenario_id for s in incumbent.scenarios if s.output_tps > 0.0}
+    inc_ids = {s.scenario_id for s in incumbent.scenarios if (s.measured_output_tps or 0) > 0}
     inc_primary = _weighted_receipt_tps(incumbent, inc_ids, scenario_weights)
     if inc_primary is None:
         return BaselineDriftAssessment(
@@ -974,8 +979,9 @@ def _stage_evidence_consistency(ctx: _VerdictContext) -> None:
                 )
 
             # 2a. wall_s & output_tps recomputation (R23).
+            # Tolerance is for receipt validation only, never for scoring.
+            tps_store[sc.scenario_id] = sc.measured_output_tps
             if not wall_valid:
-                tps_store[sc.scenario_id] = None
                 needs_positive_wall = (
                     pol.strict_evidence
                     or sc.total_output_tokens > 0
@@ -1017,9 +1023,6 @@ def _stage_evidence_consistency(ctx: _VerdictContext) -> None:
                             f"={expected_tps:.2f} (tol={tol:.2f})."
                         ),
                     )
-                    tps_store[sc.scenario_id] = round(expected_tps, 2)
-                else:
-                    tps_store[sc.scenario_id] = sc.output_tps
             else:
                 if math.isfinite(sc.output_tps) and sc.output_tps > 0.05:
                     _record_violation(
@@ -1031,9 +1034,6 @@ def _stage_evidence_consistency(ctx: _VerdictContext) -> None:
                             f"output_tps={sc.output_tps:.2f} > 0 with total_output_tokens=0."
                         ),
                     )
-                    tps_store[sc.scenario_id] = 0.0
-                else:
-                    tps_store[sc.scenario_id] = sc.output_tps if math.isfinite(sc.output_tps) else None
 
             # 2a-cap. Physical output token ceiling enforcement on BOTH sides (R30).
             cap_violated = False
@@ -1167,10 +1167,7 @@ def _stage_evidence_consistency(ctx: _VerdictContext) -> None:
                 if gp_invalid or gp_inconsistent:
                     ctx.any_regression = True
                 if wall_valid and not timing_invalid:
-                    recomputed_qps = round(sc.goodput.slo_passing_requests / float(sc.wall_s), 4)
-                    gp_store[sc.scenario_id] = (
-                        recomputed_qps if (gp_invalid or gp_inconsistent) else sc.goodput.goodput_qps
-                    )
+                    gp_store[sc.scenario_id] = round(sc.goodput.slo_passing_requests / sc.wall_s, 4)
                 else:
                     gp_store[sc.scenario_id] = None
 
@@ -2036,20 +2033,11 @@ def _stage_performance_comparison(ctx: _VerdictContext) -> None:
         inc_bad = sc.scenario_id in ctx.inc_bad_sids
         comp_bad = sc.scenario_id in ctx.comp_bad_sids
 
-        cand_tps_verified = ctx.verified_cand_tps.get(sc.scenario_id, sc.output_tps)
-        inc_tps_verified = (
-            ctx.verified_inc_tps.get(sc.scenario_id, inc.output_tps) if inc is not None else None
-        )
-        cand_gp_qps_verified = (
-            ctx.verified_cand_gp_qps.get(sc.scenario_id, sc.goodput.goodput_qps)
-            if sc.goodput is not None
-            else None
-        )
-        inc_gp_qps_verified = (
-            ctx.verified_inc_gp_qps.get(sc.scenario_id, inc.goodput.goodput_qps)
-            if (inc is not None and inc.goodput is not None)
-            else None
-        )
+        cand_tps_verified = ctx.verified_cand_tps[sc.scenario_id]
+        inc_tps_verified = ctx.verified_inc_tps.get(sc.scenario_id)
+        cand_gp_qps_verified = ctx.verified_cand_gp_qps.get(sc.scenario_id)
+        inc_gp_qps_verified = ctx.verified_inc_gp_qps.get(sc.scenario_id)
+        cand_pass_rate = _pass_rate(sc.goodput) if sc.goodput else None
 
         inc_ttft_pct = (
             None
@@ -2093,7 +2081,7 @@ def _stage_performance_comparison(ctx: _VerdictContext) -> None:
             else _pct_change(sc.itl_p99_ms, comp.itl_p99_ms if comp else None)
         )
         comp_tps_pct = (
-            _pct_change(cand_tps_verified, comp.output_tps if comp else None)
+            _pct_change(cand_tps_verified, comp.measured_output_tps if comp else None)
             if cand_tps_verified is not None
             else None
         )
@@ -2164,17 +2152,18 @@ def _stage_performance_comparison(ctx: _VerdictContext) -> None:
                     f"CONCURRENCY_OVERLAP_MISMATCH ({'; '.join(overlap_details)})"
                 )
 
-        if math.isfinite(sc.completion_rate) and sc.completion_rate < pol.min_completion_rate:
+        completion = sc.completed_requests / sc.num_requests if sc.num_requests > 0 else 0.0
+        if completion < pol.min_completion_rate:
             reg_reasons.append(
-                f"completion_rate={sc.completion_rate:.3f} < {pol.min_completion_rate:.3f}"
+                f"completion_rate={completion:.3f} < {pol.min_completion_rate:.3f}"
             )
         if (
-            sc.goodput is not None
+            cand_pass_rate is not None
             and pol.min_slo_pass_rate is not None
-            and sc.goodput.slo_pass_rate < pol.min_slo_pass_rate
+            and cand_pass_rate < pol.min_slo_pass_rate
         ):
             reg_reasons.append(
-                f"SLO pass rate={sc.goodput.slo_pass_rate:.3f} < {pol.min_slo_pass_rate:.3f}"
+                f"SLO pass rate={cand_pass_rate:.3f} < {pol.min_slo_pass_rate:.3f}"
             )
         if inc_tps_pct is not None and inc_tps_pct < -pol.max_tps_regression_pct:
             reg_reasons.append(
@@ -2248,7 +2237,7 @@ def _stage_performance_comparison(ctx: _VerdictContext) -> None:
                 candidate_sse_gap_max_ms=sc.sse_gap_max_ms,
                 candidate_tps=cand_tps_verified if cand_tps_verified is not None else 0.0,
                 candidate_goodput_qps=cand_gp_qps_verified,
-                candidate_slo_pass_rate=sc.goodput.slo_pass_rate if sc.goodput else None,
+                candidate_slo_pass_rate=cand_pass_rate,
                 candidate_effective_concurrency_mean=cand_active_c,
                 candidate_effective_concurrency_active_mean=cand_active_c,
                 candidate_effective_concurrency_wall_mean=sc.effective_concurrency_wall_mean,
@@ -2260,7 +2249,7 @@ def _stage_performance_comparison(ctx: _VerdictContext) -> None:
                 incumbent_sse_gap_max_ms=inc.sse_gap_max_ms if inc else None,
                 incumbent_tps=inc_tps_verified,
                 incumbent_goodput_qps=inc_gp_qps_verified,
-                incumbent_slo_pass_rate=inc.goodput.slo_pass_rate if (inc and inc.goodput) else None,
+                incumbent_slo_pass_rate=_pass_rate(inc.goodput) if (inc and inc.goodput) else None,
                 incumbent_effective_concurrency_mean=inc_active_c,
                 incumbent_effective_concurrency_active_mean=inc_active_c,
                 incumbent_effective_concurrency_wall_mean=(
@@ -2275,7 +2264,7 @@ def _stage_performance_comparison(ctx: _VerdictContext) -> None:
                 competitor_ttft_ms=comp.ttft_mean_ms if comp else None,
                 competitor_tpot_ms=comp.tpot_mean_ms if comp else None,
                 competitor_itl_p99_ms=comp.itl_p99_ms if comp else None,
-                competitor_tps=comp.output_tps if comp else None,
+                competitor_tps=comp.measured_output_tps if comp else None,
                 vs_competitor_ttft_pct=comp_ttft_pct,
                 vs_competitor_tpot_pct=comp_tpot_pct,
                 vs_competitor_itl_p99_pct=comp_itl_pct,
@@ -2298,11 +2287,11 @@ def _stage_performance_comparison(ctx: _VerdictContext) -> None:
     if ctx.weighted_goodput_gain is None and not candidate.scenarios and candidate.goodput is not None:
         if (
             pol.min_slo_pass_rate is not None
-            and candidate.goodput.slo_pass_rate < pol.min_slo_pass_rate
+            and _pass_rate(candidate.goodput) < pol.min_slo_pass_rate
         ):
             ctx.any_regression = True
             ctx.reasons.append(
-                f"receipt goodput: SLO pass rate={candidate.goodput.slo_pass_rate:.3f} "
+                f"receipt goodput: SLO pass rate={_pass_rate(candidate.goodput):.3f} "
                 f"< {pol.min_slo_pass_rate:.3f}"
             )
         if incumbent is not None and incumbent.goodput is not None:

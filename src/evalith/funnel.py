@@ -449,8 +449,10 @@ def run_multi_fidelity_funnel(
         for rep_metrics in all_passes:
             for sc in rep_metrics:
                 inc_sc = inc_map.get(sc.scenario_id)
-                if inc_sc is not None and inc_sc.output_tps > 0.0:
-                    cand_ratios.append(sc.output_tps / inc_sc.output_tps)
+                baseline = inc_sc.measured_output_tps if inc_sc else None
+                measured = sc.measured_output_tps
+                if baseline is not None and baseline > 0 and measured is not None:
+                    cand_ratios.append(measured / baseline)
                     inc_ones.append(1.0)
         if cand_ratios:
             ci_interval = bootstrap_gain_ci(
