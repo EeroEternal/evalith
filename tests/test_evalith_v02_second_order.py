@@ -237,8 +237,8 @@ def test_multi_fidelity_funnel_early_stops_and_computes_bootstrap_ci() -> None:
             update={
                 "output_tps": 10.0,
                 "wall_s": 1.6,
-                "ttft_mean_ms": 5000.0,
-                "tpot_mean_ms": 500.0,
+                "ttft_mean_ms": 100.0,
+                "tpot_mean_ms": 100.0,
             }
         )
         slow_s2 = slow_s1.model_copy(

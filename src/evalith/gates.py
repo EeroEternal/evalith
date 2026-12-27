@@ -13,70 +13,12 @@ from typing import Literal
 
 from evalith.client import OpenAIEndpointClient
 from evalith.privacy import sanitize_text
-from evalith.schema import GateCaseResult, GateCaseSpec, GateSuiteResult
+from evalith.schema import GateCaseResult, GateCaseSpec, GateSuiteResult, default_gate_specs
 from evalith.telemetry import TelemetrySnapshot
 
 _REPEATED_FILLER = (
     "The quick brown fox jumps over the lazy dog in a quiet valley near the river. "
 )
-
-
-def default_gate_specs() -> list[GateCaseSpec]:
-    """Return the canonical fail-stop gate suite guarding accuracy, long-ctx, and APC."""
-    return [
-        GateCaseSpec(
-            case_id="greedy_math",
-            kind="greedy_exact",
-            prompt="Compute 37 * 43 and give only the final integer.",
-            expected_substring="1591",
-            max_tokens=128,
-        ),
-        GateCaseSpec(
-            case_id="greedy_factual",
-            kind="greedy_exact",
-            prompt="What is the capital of France? Answer in one word.",
-            expected_substring="Paris",
-            max_tokens=128,
-        ),
-        GateCaseSpec(
-            case_id="needle_4k_repeated_cold",
-            kind="needle_repeated_cold",
-            target_tokens=4500,
-            expected_substring="739184",
-            max_tokens=512,
-        ),
-        GateCaseSpec(
-            case_id="needle_4k_repeated_warm_apc",
-            kind="needle_repeated_warm_apc",
-            target_tokens=4500,
-            expected_substring="739184",
-            min_cached_tokens=2048,
-            max_tokens=512,
-        ),
-        GateCaseSpec(
-            case_id="needle_32k_long_cold",
-            kind="needle_long_cold",
-            target_tokens=32768,
-            expected_substring="842917",
-            max_tokens=512,
-        ),
-        GateCaseSpec(
-            case_id="needle_32k_long_warm_apc",
-            kind="needle_long_warm_apc",
-            target_tokens=32768,
-            expected_substring="842917",
-            min_cached_tokens=16384,
-            max_tokens=512,
-        ),
-        GateCaseSpec(
-            case_id="misaligned_concurrent_apc",
-            kind="misaligned_concurrent_apc",
-            target_tokens=6000,
-            expected_substring="519283",
-            min_cached_tokens=2048,
-            max_tokens=512,
-        ),
-    ]
 
 
 def _build_repeated_needle_prefix(target_tokens: int, reference_id: str) -> str:

@@ -112,6 +112,11 @@ def bootstrap_gain_ci(
     )
 
 
+def _median_latency(items: list[ScenarioMetrics], field: str) -> float | None:
+    values = [getattr(x, field) for x in items]
+    return None if None in values else round(percentile(values, 50.0), 1)
+
+
 def _median_metrics_across_passes(passes: list[list[ScenarioMetrics]]) -> list[ScenarioMetrics]:
     """Aggregate repeated L2 passes by taking median per scenario."""
     if len(passes) == 1:
@@ -200,6 +205,10 @@ def _median_metrics_across_passes(passes: list[list[ScenarioMetrics]]) -> list[S
                 itl_p99_ms=round(percentile([x.itl_p99_ms for x in items], 50.0), 2),
                 output_tps=output_tps,
                 wall_s=wall_s,
+                timing_violations=sum(x.timing_violations for x in items),
+                output_cap_violations=sum(x.output_cap_violations or 0 for x in items),
+                e2el_mean_ms=_median_latency(items, "e2el_mean_ms"),
+                e2el_p99_ms=_median_latency(items, "e2el_p99_ms"),
                 completion_rate=completion_rate,
                 error_rate=error_rate,
                 prompt_tokens=base.prompt_tokens,
@@ -267,7 +276,7 @@ def run_multi_fidelity_funnel(
             )
 
     # ---- Stage L1: Fail-stop accuracy/APC gates + optional logprob drift + probe scenarios ----
-    gate_res: GateSuiteResult = run_gate_suite(client, suite.gates or None, fail_fast=False)
+    gate_res: GateSuiteResult = run_gate_suite(client, suite.effective_gates(), fail_fast=False)
     lp_drift: LogprobDriftResult | None = None
     if gate_res.passed and ref_logprob_fp is not None:
         if ref_logprob_fp.mode == "teacher_forced":

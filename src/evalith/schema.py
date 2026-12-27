@@ -54,6 +54,64 @@ class GateCaseSpec(BaseModel):
     prompt: str = Field(default="")
 
 
+def default_gate_specs() -> list[GateCaseSpec]:
+    """Return the canonical fail-stop gate suite guarding accuracy, long-ctx, and APC."""
+    return [
+        GateCaseSpec(
+            case_id="greedy_math",
+            kind="greedy_exact",
+            prompt="Compute 37 * 43 and give only the final integer.",
+            expected_substring="1591",
+            max_tokens=128,
+        ),
+        GateCaseSpec(
+            case_id="greedy_factual",
+            kind="greedy_exact",
+            prompt="What is the capital of France? Answer in one word.",
+            expected_substring="Paris",
+            max_tokens=128,
+        ),
+        GateCaseSpec(
+            case_id="needle_4k_repeated_cold",
+            kind="needle_repeated_cold",
+            target_tokens=4500,
+            expected_substring="739184",
+            max_tokens=512,
+        ),
+        GateCaseSpec(
+            case_id="needle_4k_repeated_warm_apc",
+            kind="needle_repeated_warm_apc",
+            target_tokens=4500,
+            expected_substring="739184",
+            min_cached_tokens=2048,
+            max_tokens=512,
+        ),
+        GateCaseSpec(
+            case_id="needle_32k_long_cold",
+            kind="needle_long_cold",
+            target_tokens=32768,
+            expected_substring="842917",
+            max_tokens=512,
+        ),
+        GateCaseSpec(
+            case_id="needle_32k_long_warm_apc",
+            kind="needle_long_warm_apc",
+            target_tokens=32768,
+            expected_substring="842917",
+            min_cached_tokens=16384,
+            max_tokens=512,
+        ),
+        GateCaseSpec(
+            case_id="misaligned_concurrent_apc",
+            kind="misaligned_concurrent_apc",
+            target_tokens=6000,
+            expected_substring="519283",
+            min_cached_tokens=2048,
+            max_tokens=512,
+        ),
+    ]
+
+
 class GateCaseResult(BaseModel):
     """Execution outcome for one gate case."""
 
@@ -334,14 +392,15 @@ class SuiteSpec(BaseModel):
     agent_trace: AgentTraceSloSpec | None = None
     cold_jit_ratio_threshold: float = Field(default=1.25, gt=1.0)
 
-    def required_gate_ids(self) -> list[str]:
-        """Return ordered, deduplicated gate case IDs required by this declarative suite."""
-        ids: list[str] = []
-        seen: set[str] = set()
-        for gate in self.gates:
-            if gate.case_id not in seen:
-                ids.append(gate.case_id)
-                seen.add(gate.case_id)
+    def effective_gates(self) -> list[GateCaseSpec]:
+        return self.gates or default_gate_specs()
+
+    def required_gate_kinds(self) -> dict[str, str]:
+        required: dict[str, str] = {}
+        for gate in self.effective_gates():
+            if gate.case_id in required:
+                raise ValueError(f"Duplicate gate ID: {gate.case_id}")
+            required[gate.case_id] = gate.kind
         if self.gate_config is not None:
             runtime_checks = (
                 (self.gate_config.health_generate_probe, "health_generate_probe"),
@@ -349,17 +408,21 @@ class SuiteSpec(BaseModel):
                 (self.gate_config.kv_checksum_ref is not None, "kv_checksum_parity"),
             )
             for enabled, gate_id in runtime_checks:
-                if enabled and gate_id not in seen:
-                    ids.append(gate_id)
-                    seen.add(gate_id)
-        return ids
+                if enabled:
+                    if gate_id in required:
+                        raise ValueError(f"Conflicting runtime gate ID: {gate_id}")
+                    required[gate_id] = gate_id
+        return required
+
+    def required_gate_ids(self) -> list[str]:
+        return list(self.required_gate_kinds())
 
     def compute_digest(self) -> str:
         """Deterministic SHA-256 digest of the declarative suite measurement contract."""
         payload = {
             "suite_id": self.suite_id,
             "protocol_version": self.protocol_version,
-            "gates": [g.model_dump(exclude_none=True) for g in self.gates],
+            "gates": [g.model_dump(exclude_none=True) for g in self.effective_gates()],
             "gate_config": (
                 self.gate_config.model_dump(exclude_none=True)
                 if self.gate_config is not None
@@ -430,6 +493,7 @@ class ScenarioMetrics(BaseModel):
     completion_rate: float
     failed_requests: int | None = None
     error_rate: float | None = None
+    timing_violations: int = Field(default=0, ge=0)
     output_cap_violations: int | None = Field(default=None, ge=0)
     prompt_tokens: int | None = None
     output_tokens: int | None = None
@@ -508,6 +572,8 @@ class TelemetryAnomaly(BaseModel):
         "DUPLICATE_GATE_RESULT",
         "CONTRADICTORY_GATE_SUMMARY",
         "EMPTY_GATE_EVIDENCE",
+        "GATE_KIND_MISMATCH",
+        "REQUEST_TIMING_MISMATCH",
     ]
     message: str
     source: Literal["candidate", "incumbent", "competitor", "comparison"] = "candidate"

@@ -174,6 +174,8 @@ def _mk_scenario(
         itl_p99_ms=itl_p99,
         output_tps=tps,
         wall_s=resolved_wall_s,
+        e2el_mean_ms=ttft,
+        e2el_p99_ms=ttft,
         completion_rate=resolved_cr,
         error_rate=error_rate,
         prompt_tokens=prompt_tokens,
@@ -1899,6 +1901,7 @@ def test_r15_scenario_set_sample_count_and_weight_integrity() -> None:
 
     trusted_suite = SuiteSpec(
         suite_id="base",
+        gates=[GateCaseSpec(case_id="g1", kind="greedy_exact")],
         protocol_version="proto.v1",
         slo=slo,
         scenarios=[
@@ -2606,6 +2609,7 @@ def test_r23_recompute_output_tps_and_completion_rate_both_sides() -> None:
     slo = SloSpec(ttft_ms=1000.0)
     suite = SuiteSpec(
         suite_id="r23_suite",
+        gates=[GateCaseSpec(case_id="g1", kind="greedy_exact")],
         protocol_version="proto.v2",
         slo=slo,
         scenarios=[
@@ -2789,6 +2793,7 @@ def test_r24_trusted_suite_enforces_effective_slo_contract_both_sides() -> None:
     relaxed_slo = SloSpec(ttft_ms=5000.0)
     suite = SuiteSpec(
         suite_id="r24_suite",
+        gates=[GateCaseSpec(case_id="g1", kind="greedy_exact")],
         protocol_version="proto.v2",
         slo=strict_slo,
         scenarios=[
@@ -3440,6 +3445,34 @@ def test_r30_output_token_ceiling_both_sides_runner_and_cli(tmp_path: Path) -> N
     assert inc_sc.output_cap_violations == 0
     inc_rec = _wrap("v1", inc_sc)
 
+    # 2,048 tokens in 1.024 s reports 2,000 TPS despite nine-second requests.
+    short = aggregate_scenario_metrics(
+        suite.scenarios[0],
+        [_mk_result(completion_tokens=256, wall_s=9.0) for _ in range(8)],
+        wall_s=1.024, slo=slo,
+    )
+    assert short.timing_violations == 8
+    for updates in (
+        {"e2el_mean_ms": 9000.0}, {"e2el_p99_ms": 9000.0},
+        {"e2el_mean_ms": None}, {"timing_violations": 1},
+    ):
+        sc = short.model_copy(update={
+            "timing_violations": 0, "e2el_mean_ms": 900.0, "e2el_p99_ms": 950.0, **updates,
+        })
+        bad = _wrap("short", sc)
+        for cand, inc in ((bad, inc_rec), (inc_rec, bad)):
+            verdict = evaluate_verdict(cand, incumbent=inc, policy=strict_pol, trusted_suite=suite)
+            assert verdict.status == VerdictStatus.REJECTED
+            assert any("REQUEST_TIMING_MISMATCH" in r for r in verdict.reasons)
+            assert verdict.weighted_tps_gain_pct is None
+            assert verdict.weighted_goodput_gain_pct is None
+
+    outside = aggregate_scenario_metrics(
+        suite.scenarios[0], [_mk_result(first_token_ts=9.9, last_token_ts=10.1)],
+        wall_s=1.0, scenario_start=10.0,
+    )
+    assert outside.timing_violations == 1
+
     # 1. Exact R30 repro: candidate claims 2560 tok/req (20480 total > 2048 legal cap) in 10.24s (2000 TPS)
     cand_overshoot_sc = aggregate_scenario_metrics(
         suite.scenarios[0],
@@ -3693,6 +3726,38 @@ def test_r31_required_gate_completeness_contradictions_and_suite_digest_binding(
     assert "ACCEPTED" in res_ok.output
     assert "Gates**: PASS (1/1)" in res_ok.output
 
+    strict_pol = RegressionPolicy(strict_evidence=True, require_trusted_suite=True)
+    wrong = cand_ok.model_copy(update={"gates": GateSuiteResult(
+        passed=True, cases=[g1_pass.model_copy(update={"kind": "health_generate_probe"})],
+    )})
+    for cand, inc in ((wrong, inc_ok), (cand_ok, wrong)):
+        verdict = evaluate_verdict(cand, incumbent=inc, policy=strict_pol, trusted_suite=suite)
+        assert verdict.status == VerdictStatus.REJECTED
+        assert any("GATE_KIND_MISMATCH" in r for r in verdict.reasons)
+
+    defaults = suite.model_copy(update={"gates": []})
+    full = [GateCaseResult(case_id=g.case_id, kind=g.kind, passed=True)
+            for g in defaults.effective_gates()]
+    assert len(full) == 7
+    explicit = defaults.model_copy(update={"gates": defaults.effective_gates()})
+    assert defaults.compute_digest() == explicit.compute_digest()
+
+    def with_defaults(receipt: ReceiptV1, cases: list[GateCaseResult]) -> ReceiptV1:
+        return receipt.model_copy(update={
+            "suite_digest": defaults.compute_digest(),
+            "gates": GateSuiteResult(passed=True, cases=cases),
+        })
+
+    baseline = with_defaults(inc_ok, full)
+    for cases, expected in ((full[:1], VerdictStatus.REJECTED), (full, VerdictStatus.ACCEPTED)):
+        verdict = evaluate_verdict(
+            with_defaults(cand_ok, cases), incumbent=baseline, policy=strict_pol,
+            trusted_suite=defaults,
+        )
+        assert verdict.status == expected, verdict.reasons
+        if cases != full:
+            assert any("MISSING_REQUIRED_GATE" in r for r in verdict.reasons)
+
     # 3. R31(a): Missing g1 (cases=[], passed=True -> PASS 0/0) -> REJECTED!
     cand_empty = _mk_r31("v2-empty", cand_sc, GateSuiteResult(passed=True, cases=[], failed_case_ids=[]))
     cand_empty_p = tmp_path / "cand_empty.json"
@@ -3740,7 +3805,6 @@ def test_r31_required_gate_completeness_contradictions_and_suite_digest_binding(
     assert "CONTRADICTORY_GATE_SUMMARY" in res_contra.output
 
     # 5. Contradictory failed_case_ids disagreeing with cases -> REJECTED!
-    strict_pol = RegressionPolicy(strict_evidence=True, require_trusted_suite=True)
     cand_contra2 = _mk_r31(
         "v2-contra2", cand_sc, GateSuiteResult(passed=True, cases=[g1_fail], failed_case_ids=[])
     )

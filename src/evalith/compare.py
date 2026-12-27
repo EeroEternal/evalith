@@ -951,6 +951,28 @@ def _stage_evidence_consistency(ctx: _VerdictContext) -> None:
             label = f"{side_label} {sc.scenario_id}"
             wall_valid = math.isfinite(sc.wall_s) and sc.wall_s > 0.0
 
+            # Both E2EL and wall time are rounded to 0.1 ms.
+            timing_invalid = sc.timing_violations > 0
+            if timing_invalid:
+                _record_violation(
+                    ctx, scenario_id=sc.scenario_id, code="REQUEST_TIMING_MISMATCH",
+                    source=side_label, message=f"REQUEST_TIMING_MISMATCH ({label}): "
+                    f"{sc.timing_violations} request(s) outside the scenario interval.",
+                )
+            for metric in ("e2el_mean_ms", "e2el_p99_ms", "ttft_mean_ms", "ttft_p99_ms"):
+                value = getattr(sc, metric)
+                if value is None:
+                    if not pol.strict_evidence or not sc.completed_requests:
+                        continue
+                elif 0 <= value <= sc.wall_s * 1000 + 0.1 + 1e-9:
+                    continue
+                timing_invalid = True
+                _record_violation(
+                    ctx, scenario_id=sc.scenario_id, code="REQUEST_TIMING_MISMATCH",
+                    source=side_label, message=f"REQUEST_TIMING_MISMATCH ({label}): "
+                    f"{metric}={value} missing or outside wall_s={sc.wall_s}.",
+                )
+
             # 2a. wall_s & output_tps recomputation (R23).
             if not wall_valid:
                 tps_store[sc.scenario_id] = None
@@ -1068,7 +1090,7 @@ def _stage_evidence_consistency(ctx: _VerdictContext) -> None:
                             ),
                         )
 
-            if cap_violated:
+            if cap_violated or timing_invalid:
                 tps_store[sc.scenario_id] = None
 
             # 2b. completion_rate / error_rate / failed_requests consistency (R23).
@@ -1144,7 +1166,7 @@ def _stage_evidence_consistency(ctx: _VerdictContext) -> None:
                 )
                 if gp_invalid or gp_inconsistent:
                     ctx.any_regression = True
-                if wall_valid:
+                if wall_valid and not timing_invalid:
                     recomputed_qps = round(sc.goodput.slo_passing_requests / float(sc.wall_s), 4)
                     gp_store[sc.scenario_id] = (
                         recomputed_qps if (gp_invalid or gp_inconsistent) else sc.goodput.goodput_qps
@@ -1824,9 +1846,7 @@ def _stage_correctness_gates(ctx: _VerdictContext) -> None:
         )
 
     # Gate pass, internal consistency, and required-gate completeness enforcement (R31).
-    required_gate_ids = (
-        ctx.trusted_suite.required_gate_ids() if ctx.trusted_suite is not None else []
-    )
+    required_gate_kinds = ctx.trusted_suite.required_gate_kinds() if ctx.trusted_suite else {}
 
     def _validate_side_gates(
         side_label: Literal["candidate", "incumbent"],
@@ -1840,6 +1860,14 @@ def _stage_correctness_gates(ctx: _VerdictContext) -> None:
         dup_gate_ids: set[str] = set()
         case_map: dict[str, bool] = {}
         for case in gates.cases:
+            expected = required_gate_kinds.get(case.case_id)
+            if expected is not None and case.kind != expected:
+                invalid = True
+                _record_violation(
+                    ctx, scenario_id="gates", code="GATE_KIND_MISMATCH", source=side_label,
+                    message=f"GATE_KIND_MISMATCH ({side_label} {case.case_id}): "
+                    f"expected {expected}, got {case.kind}.",
+                )
             if case.case_id in seen_gate_ids:
                 dup_gate_ids.add(case.case_id)
             seen_gate_ids.add(case.case_id)
@@ -1900,8 +1928,8 @@ def _stage_correctness_gates(ctx: _VerdictContext) -> None:
 
         if pol.require_gates_pass:
             enforce_required = side_label == "candidate" or pol.strict_evidence
-            if enforce_required and required_gate_ids:
-                missing_req = [gid for gid in required_gate_ids if gid not in case_map]
+            if enforce_required and required_gate_kinds:
+                missing_req = [gid for gid in required_gate_kinds if gid not in case_map]
                 if missing_req:
                     invalid = True
                     _record_violation(
@@ -1916,7 +1944,7 @@ def _stage_correctness_gates(ctx: _VerdictContext) -> None:
                     )
                 if side_label == "incumbent":
                     failed_req = [
-                        gid for gid in required_gate_ids if gid in case_map and not case_map[gid]
+                        gid for gid in required_gate_kinds if gid in case_map and not case_map[gid]
                     ]
                     if failed_req:
                         invalid = True

@@ -527,6 +527,7 @@ def _run_scenario_once(
         spec,
         results,
         wall_s,
+        scenario_start=t0,
         slo=slo,
         slo_override_applied=slo_override_applied,
     )
@@ -537,6 +538,7 @@ def aggregate_scenario_metrics(
     results: list[ChatCompletionResult],
     wall_s: float,
     *,
+    scenario_start: float | None = None,
     slo: SloSpec | None = None,
     slo_override_applied: bool = False,
 ) -> ScenarioMetrics:
@@ -561,6 +563,17 @@ def aggregate_scenario_metrics(
         for r in ok_res
         if r.first_token_ts is not None and r.last_token_ts is not None
     ]
+    start = scenario_start
+    if start is None and intervals:
+        start = min(first for first, _ in intervals)
+    timing_violations = 0
+    for result in ok_res:
+        first, last = result.first_token_ts, result.last_token_ts
+        if not 0 <= result.wall_s <= wall_s:
+            timing_violations += 1
+        elif first is not None and last is not None and start is not None:
+            if not start <= first <= last <= start + wall_s or last - first > result.wall_s:
+                timing_violations += 1
     eff_stats = compute_effective_concurrency(intervals)
 
     wall_s_stored = (
@@ -600,6 +613,7 @@ def aggregate_scenario_metrics(
         wall_s=wall_s_stored,
         completion_rate=completion_rate,
         error_rate=error_rate,
+        timing_violations=timing_violations,
         output_cap_violations=output_cap_violations,
         prompt_tokens=spec.input_tokens,
         output_tokens=spec.output_tokens,
@@ -729,7 +743,7 @@ def run_suite_with_gates(
     else:
         gate_res = run_gate_suite(
             client,
-            suite.gates or None,
+            suite.effective_gates(),
             fail_fast=False,
             allow_inferred_apc=allow_inferred_apc,
         )
